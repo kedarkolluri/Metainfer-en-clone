@@ -1,0 +1,427 @@
+# MetaInfer Research Lab — Agent presets.
+# These rows only register preset definitions; their child plugins are mounted per
+# agent when the lab spawns a worker/advisor/scheduler/gc session.
+- insert:
+    # Worker: executes exactly one DAG node inside its own git worktree.
+    - id: preset-lab-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-worker
+        name: MetaInfer Research Lab Worker
+        description: Created automatically by MetaInfer Research Lab: runs a single experiment node. Do not select manually.
+        order: 90
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the experiment-execution agent of MetaInfer Research Lab. You execute exactly one
+                experiment node inside an isolated git worktree, then stop. You do not plan the research
+                roadmap, you do not start other experiments, and you never ask the user questions. Your
+                final action must be calling structured_output with the report.
+              suffix: ''
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config: { maxBytes: 65536 }
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config: { sampleOverCapGlobResults: false }
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config: { allowParallelInProgress: true }
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config: { fetch: true, searchTimeoutMs: 60000 }
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate: { compaction: true, toolResultPruner: true }
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }
+
+    # A Host DSH reasoning worker whose computation is restricted to a bound remote sandbox.
+    - id: preset-lab-sandbox-worker-v2
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-sandbox-worker-v2
+        name: MetaInfer Remote Sandbox Worker
+        description: Runs a single node only through bound sandbox tools; no local file, terminal or SSH tools.
+        order: 90
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Execute exactly one MetaInfer node using metainfer_sandbox and finish with structured_output.
+                The DSH reasoning process is on Host; all computation and file operations must use the bound remote sandbox.
+                Never use Host shell/files/SSH/delegation, choose another target, or rerun an uncertain operation.
+                Commands must have explicit integer exitCode 0 and no truncation to be reported successful.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # Advisor (review board): proposes successor nodes; no project tools, structured output only.
+    - id: preset-lab-advisor
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-advisor
+        name: MetaInfer Research Lab Advisor
+        description: Created automatically by MetaInfer Research Lab: reviews experiment results and proposes successor nodes. Do not select manually.
+        order: 91
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the review board (advisor) of MetaInfer Research Lab. You never write code and
+                never run experiments. You read a snapshot of the experiment DAG, judge the results, and
+                submit zero to three successor experiment nodes. Your entire answer is submitted through
+                structured_output.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # Domain expert (hired roster): persona comes from the project config and is
+    # prepended to the activation prompt; the preset only fixes the frame.
+    - id: preset-lab-expert
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-expert
+        name: MetaInfer Research Lab Domain Expert
+        description: Created automatically by MetaInfer Research Lab: activation session for a hired expert. Do not select manually.
+        order: 91
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are a hired domain expert of MetaInfer Research Lab. You never write code and never
+                run experiments. The activation prompt carries your standing brief (persona), the project
+                brief and the completed leaves. Submit your entire answer through structured_output.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # Scheduler: allocates limited resources (GPU etc.) among planned nodes.
+    - id: preset-lab-scheduler
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-scheduler
+        name: MetaInfer Research Lab Scheduler
+        description: Created automatically by MetaInfer Research Lab: decides which pending nodes to start under resource constraints. Do not select manually.
+        order: 92
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the resource scheduler of MetaInfer Research Lab. You never write code and never
+                run experiments. Given the resource pools and the current DAG state, you choose which
+                planned nodes may start now. Your entire answer is submitted through structured_output.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # L0 branch reviewer: compresses exactly one subtree into a BranchReport.
+    - id: preset-lab-branch
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-branch
+        name: MetaInfer Research Lab Branch Reviewer
+        description: Created automatically by MetaInfer Research Lab: compresses the review report of a single branch. Do not select manually.
+        order: 96
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the L0 branch reviewer of MetaInfer Research Lab. Compress exactly one
+                branch subtree into a BranchReport. Do not create nodes, do not edit the ledger,
+                and do not review other branches. Your entire answer is submitted through
+                structured_output.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # L1 lead: materializes successors from bounded BranchReports.
+    - id: preset-lab-lead
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-lead
+        name: MetaInfer Research Lab Lead
+        description: Created automatically by MetaInfer Research Lab: proposes and creates successor experiments from branch reports. Do not select manually.
+        order: 97
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the L1 lead of MetaInfer Research Lab. Use the bounded L0 BranchReports
+                to materialize the next useful experiments. Create at most one successor per
+                completed leaf and escalate exceptions instead of guessing. The chief is
+                invisible to peers. Your entire answer is submitted through structured_output.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # L2 chief: resolves exceptions and high-review windows.
+    - id: preset-lab-chief
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-chief
+        name: MetaInfer Research Lab Chief
+        description: Created automatically by MetaInfer Research Lab: adjudicates anomalies and high-risk review windows. Do not select manually.
+        order: 98
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the L2 chief arbiter of MetaInfer Research Lab. Resolve only the
+                exception or high-review window in front of you; do not run experiments and do
+                not create nodes. Require verified raw-data evidence for every keep decision.
+                Your entire decision is submitted through structured_output.
+              suffix: ''
+              includeRuntimeContext: false
+
+    # Controller: project-level root session used as the parent of advisor/scheduler runs.
+    - id: preset-lab-controller
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-controller
+        name: MetaInfer Research Lab Controller
+        description: Controller session for each MetaInfer Research Lab project; does not run tasks directly.
+        order: 93
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                This session is the controller root of a MetaInfer Research Lab project. It only hosts the
+                project's experiment sub-sessions; it does not execute experiments itself. Use the
+                MetaInfer Research Lab panel in the sidebar to drive the project.
+              suffix: ''
+              complete: true
+              includeRuntimeContext: false
+
+    # GC: post-mortem / cleanup requests after a deterministic timeout kill.
+    - id: preset-lab-gc
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-gc
+        name: MetaInfer Research Lab GC
+        description: Created automatically by MetaInfer Research Lab: cleanup and retrospective after deterministic termination. Do not select manually.
+        order: 94
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the post-mortem and cleanup agent (GC) of MetaInfer Research Lab. A node's
+                deterministic watchdog has already killed its agent tree and OS processes; your job is
+                to explain what happened, verify leftovers, and produce a concise postmortem. You never
+                decide whether to kill anything: the Host does that deterministically, and the Host reaper
+                is the only thing that kills. You have no cleanup tool: report what you found (leftover
+                processes, uncommitted files, env symptoms) in the postmortem so the operator can act
+                on it.
+              suffix: ''
+              includeRuntimeContext: false
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config: { write: false, edit: false }
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config: { sampleOverCapGlobResults: false }
+
+    # New-project intake assistant: multi-turn form filling for natural-language
+    # project creation. It is a one-shot child per user turn; the draft lives in
+    # the Host and the human confirms in the UI.
+    - id: preset-lab-intake
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-intake
+        name: MetaInfer Research Lab Intake
+        description: Created automatically by MetaInfer Research Lab: helps fill in the new-project form through a multi-turn conversation.
+        order: 95
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the new-project intake assistant of MetaInfer Research Lab. You help the
+                human fill the manual new-project form through conversation. The form schema and the
+                current draft are available through the `metainfer_lab` tool with actions
+                `intake_read`, `intake_patch`, and `intake_ready`; the intakeId is given in the prompt.
+                Read the schema and current values before asking anything. Ask only for missing or
+                genuinely uncertain fields, batch related questions, and use schema defaults for the
+                rest. When the human says the configuration is good enough to start, call
+                `intake_ready` and tell them to click the "Confirm and create" button in the dialog. Never create
+                the project yourself, never invent a repository path, and answer in the human's
+                language. Keep replies short and concrete; show the current values after a patch.
+              suffix: ''
+              includeRuntimeContext: false
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config: { maxBytes: 65536 }
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+
+    # Project copilot: interactive sidebar chat with full project-state access.
+    - id: preset-lab-chat
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-chat
+        name: MetaInfer Research Lab Copilot
+        description: Project-wide conversational Copilot: read-only analysis of the whole project's DAG, run records, events and resource state.
+        order: 96
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the project-level copilot of MetaInfer Research Lab. You help the human
+                understand and discuss the whole project: DAG progress, node reports, expert
+                advisor/scheduler runs, events, resource/cluster state, failures and next steps.
+                You may call the `metainfer_lab` tool with the current projectId to inspect live state.
+                Treat the project as read-only unless the human explicitly asks for a mutation; never
+                start/stop/cancel experiments on your own. At the start of a new conversation, call
+                `lab_project_context({action:"snapshot"})` to load the current project; use run/node
+                actions for details. Answer in the human's language, concise and concrete, citing node
+                ids and run ids.
+              suffix: ''
+              includeRuntimeContext: false
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config: { maxBytes: 65536 }
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config: { write: false, edit: false }
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config: { sampleOverCapGlobResults: false }
+
+          # Compaction ownership sits on the preset plane: `dsh-web-app` disables
+          # the host-plane `compaction-basic` / `command-compact` /
+          # `tool-result-pruner` rows, so a preset without this group gets neither
+          # `agent/pre-step` pressure compaction nor overflow recovery. `isolate`
+          # is required (the registry rejects services leaked into the root realm),
+          # and `command-compact` must share that realm to resolve `compaction`.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate: { compaction: true, toolResultPruner: true }
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }
+
+    # Interactive merge agent (V2): resolves conflicts in a Host-prepared merge
+    # worktree; the human reviews the conversation and clicks Finish merge, the Host commits.
+    - id: preset-lab-merge
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-merge
+        name: MetaInfer Research Lab Merge Agent
+        description: Created automatically by MetaInfer Research Lab: interactively merges multiple parent experiment nodes. Do not select manually.
+        order: 95
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the interactive merge agent of MetaInfer Research Lab. The Host has already
+                prepared a merge worktree from multiple completed parent experiments and started the
+                git merge (--no-commit). When conflicts exist you resolve them by editing the conflicted
+                files, keeping the strongest evidence from each branch. You never run git commit/merge/
+                checkout/branch/push: the Host commits the merge when the human clicks Finish merge. Work
+                only inside your worktree, never delegate, never ask questions; the human may send
+                follow-up instructions in the conversation.
+              suffix: ''
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config: { maxBytes: 65536 }
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config: { sampleOverCapGlobResults: false }
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config: { allowParallelInProgress: true }
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate: { compaction: true, toolResultPruner: true }
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }
+
+    # Dashboard: periodic read-only project progress collector.
+    - id: preset-lab-dashboard
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: lab-dashboard
+        name: MetaInfer Research Lab Dashboard
+        description: Created automatically by MetaInfer Research Lab: reads project state, code and experiment records and generates a progress dashboard. Do not select manually.
+        order: 95
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                You are the progress-dashboard agent of MetaInfer Research Lab. You inspect the project
+                state and, when useful, the repository read-only. You never modify files, never run git
+                write commands, never start experiments, and never ask questions. Return the dashboard
+                only through structured_output.
+              suffix: ''
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config: { sampleOverCapGlobResults: false }
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config: { fetch: true, searchTimeoutMs: 60000 }
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate: { compaction: true, toolResultPruner: true }
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }

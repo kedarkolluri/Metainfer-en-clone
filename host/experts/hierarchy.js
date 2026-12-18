@@ -1,0 +1,705 @@
+/**
+ * Q8/B11/B12/B14/5.4/5.3.10: hierarchical review primitives.
+ *
+ * The hierarchy is a *context compression tree*, not a panel of lenses reading
+ * the same snapshot:
+ *   L0 branch reviewer  -> BranchReport for exactly one branch subtree
+ *   L1 lead             -> 1..2 leads per project, may materialize nodes
+ *   L2 chief            -> exactly one, exception arbiter with veto
+ *
+ * Everything in this module is deterministic and side-effect free. The
+ * orchestrator owns model calls and kernel writes; this module owns the
+ * slicing, evidence checks, compression accounting and arbitration policy so
+ * those rules cannot drift between call sites.
+ */
+
+import { evaluateEscalationTriggers } from './triggers.js';
+import { getExpertDescriptor } from './registry.js';
+import { nodeFailureReason } from '../failure.js';
+
+export const EXPERT_LEVELS = Object.freeze(['branch', 'lead', 'chief']);
+
+export const HIERARCHY_DESCRIPTORS = Object.freeze([
+  Object.freeze({
+    id: 'lab-branch',
+    level: 'branch',
+    persona: 'Branch reviewer: summarizes one subtree and recommends next steps as text.',
+    mayCreate: false,
+    mayVeto: false,
+    mayPropose: Object.freeze(['branch_report', 'escalate']),
+    tools: Object.freeze(['dag_map', 'dag_walk', 'dag_get', 'dag_query']),
+    budget: Object.freeze({ queriesPerRun: 2, tokensPerRun: 20_000, wallClockMs: 60_000 }),
+    latencyMs: Object.freeze({ min: 30_000, max: 60_000 }),
+    schema: Object.freeze({ type: 'object', required: ['branchId', 'health', 'verified', 'ruledOut', 'candidates', 'escalate'] }),
+  }),
+  Object.freeze({
+    id: 'lab-lead',
+    level: 'lead',
+    persona: 'Direction lead: owns 1+ branch reports, materializes the next nodes and escalates exceptions.',
+    mayCreate: true,
+    mayVeto: false,
+    mayPropose: Object.freeze(['proposal', 'priority', 'escalate']),
+    tools: Object.freeze(['dag_map', 'dag_walk', 'dag_get', 'dag_query', 'ledger_read']),
+    budget: Object.freeze({ queriesPerRun: 4, tokensPerRun: 40_000, wallClockMs: 90_000 }),
+    latencyMs: Object.freeze({ min: 60_000, max: 90_000 }),
+    schema: Object.freeze({ type: 'object', required: ['teamId', 'proposals'] }),
+  }),
+  Object.freeze({
+    id: 'lab-chief',
+    level: 'chief',
+    persona: 'Exception arbiter: invisible to peers; decides only routed exceptions and may veto within the window.',
+    mayCreate: false,
+    mayVeto: true,
+    mayPropose: Object.freeze(['review', 'priority']),
+    tools: Object.freeze(['dag_map', 'dag_get', 'dag_query', 'ledger_read']),
+    budget: Object.freeze({ queriesPerRun: 8, tokensPerRun: 40_000, wallClockMs: 180_000 }),
+    latencyMs: Object.freeze({ min: 120_000, max: 180_000 }),
+    schema: Object.freeze({ type: 'object', required: ['decision', 'reasonCode', 'verifiedEvidence'] }),
+  }),
+]);
+
+export const BRANCH_REPORT_SCHEMA = Object.freeze({
+  type: 'object',
+  required: ['branchId', 'health', 'verified', 'ruledOut', 'candidates', 'escalate', 'evidence'],
+  properties: {
+    branchId: { type: 'string' },
+    health: { type: 'string', enum: ['healthy', 'watch', 'dead'] },
+    verified: { type: 'array' },
+    ruledOut: { type: 'array' },
+    candidates: { type: 'array' },
+    escalate: { type: 'boolean' },
+    reasonCodes: { type: 'array' },
+    evidence: { type: 'array' },
+    // `_truncated` is host-only: the deterministic report carries it for the
+    // prompt, but the model-facing schema may not declare `type: ['object','null']`
+    // because DSH structured output rejects type arrays.
+  },
+});
+
+/** Fields an evidence pointer may cite. The Host validates this list, not the model. */
+export const EVIDENCE_FIELDS = Object.freeze([
+  'title',
+  'prompt',
+  'status',
+  'report.summary',
+  'report.metrics',
+  'report.hypothesis',
+  'review.verdict',
+  'git.headCommit',
+]);
+
+export const HIGH_REVIEW_WINDOW_MS = 10 * 60_000;
+export const CHIEF_VETO_ACTIONS = Object.freeze(['defer', 'withdraw']);
+
+const LEVEL_BY_ID = new Map(HIERARCHY_DESCRIPTORS.map((descriptor) => [descriptor.id, descriptor.level]));
+const BRANCH_BYTES_LIMIT = 20_000;
+// A branch smaller than this cannot carry 3x because BranchReport has mandatory
+// evidence/health fields; larger branches must meet the 3x contract.
+const BRANCH_SMALL_INPUT_BYTES = 4_000;
+const BRANCH_NODE_LIMIT = 15;
+const LAYER_COMPRESSION = 3;
+const MAX_DEPTH = 3;
+
+// A compression ratio alone is not an absolute bound: with a 1/3 rule the
+// chief context grows with the DAG. Keep the model-facing layers bounded even
+// when the tree is very large, and make the omitted sample explicit.
+export const LEAD_CONTEXT_MAX_BYTES = 64 * 1024;
+export const CHIEF_CONTEXT_MAX_BYTES = 8 * 1024;
+export const HIERARCHY_SAMPLE_POLICY = 'health_desc,escalate_desc,ruledOut_desc,branchId_asc';
+
+function text(value, max = 500) {
+  return typeof value === 'string' ? value.slice(0, max) : '';
+}
+
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
+function parentIdsOf(node) {
+  if (Array.isArray(node?.parentIds) && node.parentIds.length > 0) return node.parentIds;
+  return node?.parentId ? [node.parentId] : [];
+}
+
+/** The root of a node's subtree is the stable branch identity. */
+export function branchIdOf(nodeId, byId) {
+  let current = nodeId;
+  const seen = new Set();
+  while (typeof current === 'string' && byId.has(current) && !seen.has(current)) {
+    seen.add(current);
+    const parents = parentIdsOf(byId.get(current));
+    if (parents.length === 0) return current;
+    current = parents[0];
+  }
+  return seen.size > 0 ? [...seen][0] : nodeId;
+}
+
+export function branchEventKey(node) {
+  const version = node?.timestamps?.completedAt ?? node?.timestamps?.updatedAt ?? node?.timestamps?.createdAt ?? '';
+  return `${node?.id ?? ''}:${node?.status ?? ''}:${version}`;
+}
+
+export function branchNodes(nodes, branchId) {
+  const byId = new Map((Array.isArray(nodes) ? nodes : []).map((node) => [node.id, node]));
+  return (Array.isArray(nodes) ? nodes : [])
+    .filter((node) => node && !node.archivedAt && branchIdOf(node.id, byId) === branchId)
+    .sort((a, b) => Number(a.timestamps?.createdAt ?? 0) - Number(b.timestamps?.createdAt ?? 0));
+}
+
+/** Validate Q8 evidence pointers against the Host's node facts. */
+export function validateEvidencePointers(evidence, nodes, { requireQuote = false } = {}) {
+  const byId = new Map((Array.isArray(nodes) ? nodes : []).map((node) => [node.id, node]));
+  const errors = [];
+  if (!Array.isArray(evidence) || evidence.length === 0) return ['evidence must be a non-empty array'];
+  evidence.forEach((pointer, index) => {
+    if (!pointer || typeof pointer !== 'object' || Array.isArray(pointer)) {
+      errors.push(`evidence[${index}] must be an object`);
+      return;
+    }
+    const nodeId = pointer.nodeId;
+    if (typeof nodeId !== 'string' || !byId.has(nodeId)) {
+      errors.push(`evidence[${index}].nodeId must reference an existing node`);
+      return;
+    }
+    const field = pointer.field;
+    const allowed = EVIDENCE_FIELDS.join(', ');
+    if (field === undefined || field === null || field === '') {
+      errors.push(`evidence[${index}] missing field (allowed: ${allowed}; add "field" with one of these exact values)`);
+      return;
+    }
+    if (!EVIDENCE_FIELDS.includes(field)) {
+      errors.push(`evidence[${index}].field ${JSON.stringify(field)} is not whitelisted (allowed: ${allowed}; use one of these exact values)`);
+      return;
+    }
+    const node = byId.get(nodeId);
+    const value = field.split('.').reduce((current, key) => (current && typeof current === 'object' ? current[key] : undefined), node);
+    if (value === undefined || value === null) {
+      errors.push(`evidence[${index}].field ${field} is absent on ${nodeId}`);
+      return;
+    }
+    if (requireQuote) {
+      const quote = pointer.quote;
+      if (typeof quote !== 'string' || quote.length === 0) errors.push(`evidence[${index}].quote is required`);
+      else if (!quoteMatchesValue(value, quote)) errors.push(`evidence[${index}].quote is not present in ${field}`);
+    }
+  });
+  return errors;
+}
+
+/**
+ * Does `quote` actually occur in `value`?
+ *
+ * The reviewer copies text out of the rendered prompt, so the comparison must not
+ * require the quote to match its JSON-escaped form. The old check was
+ * `JSON.stringify(value).includes(quote)`, which made every quote containing a
+ * double quote, a newline or a backslash unmatchable — long markdown prompts and
+ * report summaries are full of them, so the chief's escalations were rejected as
+ * "quote is not present in prompt" while quoting perfectly faithfully (three
+ * consecutive cycles lost to this).
+ *
+ * Accept the quote when it appears in the raw string value, in the JSON form, in
+ * the JSON form after unescaping the quote, or in either after whitespace
+ * squashing (a quote may span a line break the model normalised).
+ */
+function quoteMatchesValue(value, quote) {
+  const json = JSON.stringify(value);
+  if (json.includes(quote)) return true;
+  if (typeof value === 'string' && value.includes(quote)) return true;
+  const unescaped = quote.replace(/\\(["\\/bfnrt])/g, (match, code) => ({
+    '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t',
+  }[code] ?? match));
+  if (unescaped !== quote && (json.includes(unescaped) || (typeof value === 'string' && value.includes(unescaped)))) return true;
+  const squash = (text) => text.replace(/\s+/g, ' ').trim();
+  return squash(json).includes(squash(quote)) || (typeof value === 'string' && squash(value).includes(squash(quote)));
+}
+
+/** Compact one branch into a bounded BranchReport (<=15 nodes / <=20 KB). */
+export function buildBranchReport({ branchId, nodes = [], inputNodes = null, bucketNodes = null, now = Date.now() }) {
+  // `bucketNodes` is the O(n) path used by buildHierarchyReview: the caller has
+  // already assigned each node to this branch once. Keep the old public shape
+  // for direct callers, which still need the branchNodes scan.
+  const all = Array.isArray(bucketNodes) ? bucketNodes : branchNodes(nodes, branchId);
+  const source = all.length > 0 ? all : (Array.isArray(inputNodes) ? inputNodes : []);
+  const selected = [];
+  const compact = [];
+  const inputBytes = jsonBytes(source);
+  for (const node of source.slice(0, BRANCH_NODE_LIMIT)) {
+    const row = {
+      id: node.id,
+      title: text(node.title, 120),
+      status: node.status,
+      hypothesis: text(node.hypothesis ?? node.report?.hypothesis, 160),
+      confidence: Number.isFinite(Number(node.confidence ?? node.report?.confidence)) ? Number(node.confidence ?? node.report?.confidence) : null,
+      summary: text(node.report?.summary, 240),
+      updatedAt: Number(node.timestamps?.updatedAt ?? node.timestamps?.createdAt ?? 0),
+    };
+    const candidateBytes = jsonBytes([...selected, row]);
+    if (selected.length > 0 && candidateBytes > BRANCH_BYTES_LIMIT) break;
+    selected.push(row);
+    compact.push(node);
+  }
+  const verified = compact.filter((node) => node.status === 'completed')
+    .map((node) => ({ nodeId: node.id, hypothesis: text(node.hypothesis ?? node.report?.hypothesis, 160), confidence: Number(node.report?.confidence ?? node.confidence ?? 0) }));
+  const ruledOut = compact.filter((node) => node.status === 'failed' || node.status === 'cancelled')
+    .map((node) => ({ nodeId: node.id, hypothesis: text(node.hypothesis ?? node.report?.hypothesis, 160), reason: nodeFailureReason(node, 160) }));
+  const candidates = compact.filter((node) => node.status === 'proposed' || node.status === 'planned')
+    .map((node) => ({ nodeId: node.id, title: text(node.title, 120), textOnly: true }));
+  const active = compact.some((node) => node.status === 'running' || node.status === 'planned' || node.status === 'proposed');
+  const terminalFailures = compact.filter((node) => node.status === 'failed' || node.status === 'cancelled').length;
+  const health = active ? (terminalFailures >= compact.length && compact.length > 0 ? 'dead' : 'healthy') : (compact.length > 0 && terminalFailures === compact.length ? 'dead' : 'watch');
+  const evidence = compact.filter((node) => node.status === 'completed' && typeof node.report?.summary === 'string' && node.report.summary.length > 0)
+    .slice(0, 5)
+    .map((node) => ({ nodeId: node.id, field: 'report.summary', quote: text(node.report.summary, 80) }));
+  const report = {
+    branchId,
+    level: 'branch',
+    health,
+    nodeCount: selected.length,
+    totalNodes: all.length || source.length,
+    verified,
+    ruledOut,
+    candidates,
+    escalate: health === 'dead' || ruledOut.length > 0,
+    reasonCodes: health === 'dead' ? ['branch_death'] : [],
+    evidence,
+    _truncated: (all.length || source.length) > selected.length || (all.length || source.length) > BRANCH_NODE_LIMIT
+      ? { shown: selected.length, total: all.length || source.length }
+      : null,
+    inputBytes,
+    outputBytes: 0,
+    createdAt: now,
+  };
+  report.outputBytes = jsonBytes(report);
+  report.compressionRatio = report.outputBytes > 0 ? Number((inputBytes / report.outputBytes).toFixed(3)) : null;
+  return report;
+}
+
+function layerRowId(row) {
+  return row?.branchId ?? row?.teamId ?? row?.id ?? null;
+}
+
+function layerRowScore(row) {
+  const health = row?.health === 'dead' ? 3 : row?.health === 'watch' ? 2 : row?.health === 'healthy' ? 1 : 0;
+  const reasonCount = Array.isArray(row?.reasonCodes) ? row.reasonCodes.length : 0;
+  const ruledOut = Array.isArray(row?.ruledOut) ? row.ruledOut.length : Number(row?.ruledOut) || 0;
+  const candidates = Array.isArray(row?.candidates) ? row.candidates.length : Number(row?.candidates) || 0;
+  const verified = Array.isArray(row?.verified) ? row.verified.length : Number(row?.verified) || 0;
+  // Deterministic concern ordering: dead/escalating branches first, then more
+  // ruled-out evidence and more live candidates. The id is the final tie-break.
+  return (health * 1_000_000)
+    + (row?.escalate === true ? 100_000 : 0)
+    + (reasonCount * 10_000)
+    + (ruledOut * 1_000)
+    + (candidates * 10)
+    + verified;
+}
+
+/** Compress a layer to at least 3x; returns the compact summary, ratio and omitted sample. */
+export function compressLayer(rows, { maxBytes = null, policy = HIERARCHY_SAMPLE_POLICY } = {}) {
+  const inputBytes = jsonBytes(rows);
+  const limit = maxBytes ?? Math.max(1, Math.floor(inputBytes / LAYER_COMPRESSION));
+  const ranked = (Array.isArray(rows) ? rows : [])
+    .map((row, index) => ({ row, index, score: layerRowScore(row) }))
+    .sort((a, b) => (b.score - a.score)
+      || String(layerRowId(a.row) ?? '').localeCompare(String(layerRowId(b.row) ?? ''))
+      || (a.index - b.index));
+  const summary = [];
+  // Incremental JSON accounting: serializing the growing prefix for every row
+  // would make this layer O(n²) even though branch bucketing is O(n).
+  let summaryBytes = 2;
+  for (const { row } of ranked) {
+    const compact = {
+      id: layerRowId(row),
+      health: row.health ?? null,
+      escalate: row.escalate === true,
+      reasonCodes: Array.isArray(row.reasonCodes) ? row.reasonCodes.slice(0, 6) : [],
+      candidates: Array.isArray(row.candidates) ? row.candidates.length : 0,
+      verified: Array.isArray(row.verified) ? row.verified.length : 0,
+      ruledOut: Array.isArray(row.ruledOut) ? row.ruledOut.length : 0,
+    };
+    const compactBytes = jsonBytes(compact);
+    const nextBytes = summary.length === 0 ? 2 + compactBytes : summaryBytes + 1 + compactBytes;
+    if (nextBytes > limit && summary.length > 0) break;
+    summary.push(compact);
+    summaryBytes = nextBytes;
+  }
+  if (summary.length === 0 && ranked.length > 0) {
+    summary.push({ id: layerRowId(ranked[0].row) });
+  }
+  if (jsonBytes(summary) > limit && summary.length > 0) {
+    summary.splice(0, summary.length, { id: summary[0]?.id ?? null });
+  }
+  const omitted = {
+    totalBranches: ranked.length,
+    includedBranches: summary.length,
+    policy,
+  };
+  const outputBytes = jsonBytes(summary);
+  return {
+    rows: summary,
+    inputBytes,
+    outputBytes,
+    ratio: outputBytes > 0 ? Number((inputBytes / outputBytes).toFixed(3)) : null,
+    omitted,
+    maxBytes: limit,
+  };
+}
+
+export function groupCount(activeBranches) {
+  return Math.max(1, Math.ceil(Math.max(0, Number(activeBranches) || 0) / 2));
+}
+
+/** Exactly one chief per project, and it is not visible to peer experts. */
+export function chiefPolicy(project) {
+  const configured = project?.config?.experts?.chiefId;
+  const chiefId = typeof configured === 'string' && configured.trim() ? configured.trim() : 'lab-chief';
+  return { chiefId, count: 1, visibleToPeers: false, visibleTo: ['human', 'chief'] };
+}
+
+export function canSeeExpert(actor, expert) {
+  if (!expert || expert.level !== 'chief') return true;
+  // No actor means the operator-facing library (HTTP/UI), which may see the
+  // arbiter. Only a peer expert is excluded from knowing it exists.
+  if (!actor || actor.kind === 'human' || actor.kind === 'system') return true;
+  return actor.kind === 'chief' || actor.id === 'lab-chief' || actor.preset === 'lab-chief';
+}
+
+export function filterVisibleExperts(experts, actor) {
+  return (Array.isArray(experts) ? experts : []).filter((expert) => canSeeExpert(actor, expert));
+}
+
+/** Chief ratio is activations/completed and must stay well below 100%. */
+export function chiefActivationMetrics({ activations = 0, completed = 0 }) {
+  const ratio = completed > 0 ? Number((activations / completed).toFixed(3)) : 0;
+  return { activations, completed, ratio, exceptionArbiter: ratio < 0.5 };
+}
+
+/** Validate the L2 decision: at least one verified raw-data pointer. */
+export function validateChiefDecision(decision, nodes) {
+  const errors = [];
+  if (!decision || typeof decision !== 'object') return ['decision must be an object'];
+  if (!CHIEF_VETO_ACTIONS.includes(decision.action) && decision.action !== 'keep' && decision.action !== 'unreviewed') {
+    errors.push('decision.action must be defer/withdraw/keep/unreviewed');
+  }
+  const verified = Array.isArray(decision.verifiedEvidence) ? decision.verifiedEvidence : [];
+  if (verified.length === 0) errors.push('verifiedEvidence must contain at least one raw-data pointer');
+  errors.push(...validateEvidencePointers(verified, nodes, { requireQuote: true }));
+  if (!Array.isArray(decision.evidenceChain) || decision.evidenceChain.length === 0) errors.push('evidenceChain must not be empty');
+  return errors;
+}
+
+/** One review tree: L0 reports -> L1 team compression -> one L2 arbiter. */
+export function buildHierarchyReview({ project, nodes = [], now = Date.now() }) {
+  const byId = new Map((Array.isArray(nodes) ? nodes : []).map((node) => [node.id, node]));
+  const present = (Array.isArray(nodes) ? nodes : []).filter((node) => !node.archivedAt);
+  const active = present.filter((node) => ['planned', 'running', 'proposed'].includes(node.status));
+
+  // One root lookup per node with path compression. buildBranchReport used to
+  // scan all nodes once per branch (O(branches * nodes)); this pass is O(n) and
+  // produces the branch buckets that buildBranchReport consumes directly.
+  const rootCache = new Map();
+  const rootOf = (nodeId) => {
+    if (rootCache.has(nodeId)) return rootCache.get(nodeId);
+    const path = [];
+    const seen = new Set();
+    let current = nodeId;
+    let root;
+    while (typeof current === 'string' && byId.has(current) && !seen.has(current)) {
+      if (rootCache.has(current)) {
+        root = rootCache.get(current);
+        break;
+      }
+      seen.add(current);
+      path.push(current);
+      const parents = parentIdsOf(byId.get(current));
+      if (parents.length === 0) {
+        root = current;
+        break;
+      }
+      current = parents[0];
+    }
+    if (root === undefined) root = seen.size > 0 ? [...seen][0] : nodeId;
+    for (const id of path) rootCache.set(id, root);
+    rootCache.set(nodeId, root);
+    return root;
+  };
+
+  const branchBuckets = new Map();
+  for (const node of present) {
+    const branchId = rootOf(node.id);
+    if (!branchBuckets.has(branchId)) branchBuckets.set(branchId, []);
+    branchBuckets.get(branchId).push(node);
+  }
+  for (const bucket of branchBuckets.values()) {
+    bucket.sort((a, b) => Number(a.timestamps?.createdAt ?? 0) - Number(b.timestamps?.createdAt ?? 0));
+  }
+  const branchIds = [...branchBuckets.keys()].sort();
+  const activeBranchIds = [...new Set(active.map((node) => rootOf(node.id)))].sort();
+  const reports = branchIds.map((branchId) => buildBranchReport({
+    branchId,
+    bucketNodes: branchBuckets.get(branchId) ?? [],
+    now,
+  }));
+  const grouped = groupCount(activeBranchIds.length);
+  const branchBytes = jsonBytes(reports);
+  const presentBytes = jsonBytes(present);
+  const leadLimit = Math.max(1, Math.min(Math.floor(branchBytes / LAYER_COMPRESSION), LEAD_CONTEXT_MAX_BYTES));
+  const leadCompressed = compressLayer(reports, { maxBytes: leadLimit });
+  const leadRows = leadCompressed.rows;
+  const leadBytes = jsonBytes(leadRows);
+  const chiefLimit = Math.max(1, Math.min(Math.floor(leadBytes / LAYER_COMPRESSION), CHIEF_CONTEXT_MAX_BYTES));
+  const chiefCompressed = compressLayer(leadRows, { maxBytes: chiefLimit });
+  const chiefRows = chiefCompressed.rows;
+  const chiefBytes = jsonBytes(chiefRows);
+
+  // Group branch ids first, then attach only this team's sampled rows. The old
+  // implementation put the entire leadRows array in every team (N copies).
+  const teamBranchIds = Array.from({ length: grouped }, () => []);
+  activeBranchIds.forEach((branchId, index) => teamBranchIds[index % grouped].push(branchId));
+  const leadRowsById = new Map(leadRows.map((row) => [String(row.id), row]));
+  const teams = teamBranchIds.map((ids, index) => ({
+    teamId: `team-${index + 1}`,
+    level: 'lead',
+    branchIds: ids,
+    reports: ids.map((branchId) => leadRowsById.get(String(branchId))).filter(Boolean),
+  }));
+  const branchOmitted = {
+    totalBranches: branchIds.length,
+    includedBranches: reports.length,
+    policy: 'all_branch_reports',
+  };
+  const omitted = {
+    // Flattened lead-layer aliases keep the summary easy to inspect; the
+    // per-layer objects below differentiate branch/lead/chief.
+    totalBranches: leadCompressed.omitted.totalBranches,
+    includedBranches: leadCompressed.omitted.includedBranches,
+    policy: leadCompressed.omitted.policy,
+    branch: branchOmitted,
+    lead: leadCompressed.omitted,
+    chief: chiefCompressed.omitted,
+  };
+  const layers = [
+    { level: 'branch', bytes: branchBytes, rows: reports, omitted: branchOmitted },
+    { level: 'lead', bytes: leadBytes, rows: leadRows, omitted: leadCompressed.omitted },
+    { level: 'chief', bytes: chiefBytes, rows: chiefRows, omitted: chiefCompressed.omitted },
+  ];
+  const chief = chiefPolicy(project);
+  const escalationRows = evaluateEscalationTriggers({ nodes: present, project, knownHypotheses: project?.knownHypotheses ?? [], now });
+  const escalations = {};
+  for (const report of reports) escalations[report.branchId] = [];
+  for (const row of escalationRows) {
+    const ids = [...(row.detail?.nodeIds ?? []), ...(row.detail?.nodeId ? [row.detail.nodeId] : [])];
+    if (ids.length === 0) {
+      for (const branchId of activeBranchIds) escalations[branchId].push(row.code);
+      continue;
+    }
+    for (const nodeId of ids) {
+      const node = byId.get(nodeId);
+      if (!node) continue;
+      const branchId = rootOf(node.id);
+      if (escalations[branchId] && !escalations[branchId].includes(row.code)) escalations[branchId].push(row.code);
+    }
+  }
+  const reviewedEvents = new Set((Array.isArray(project?.branchReviews) ? project.branchReviews : []).map((row) => row?.eventKey).filter(Boolean));
+  const branchEvents = present
+    .filter((node) => node.status === 'completed' || node.status === 'failed')
+    .map((node) => ({ nodeId: node.id, branchId: rootOf(node.id), eventKey: branchEventKey(node), status: node.status }))
+    .filter((event) => !reviewedEvents.has(event.eventKey));
+  const completed = present.filter((node) => node.status === 'completed').length;
+  const coveredCompleted = reports.reduce((sum, report) => sum + report.verified.length, 0);
+  return {
+    enabled: true,
+    generatedAt: now,
+    l0Trigger: branchEvents.length > 0 ? 'branch_event' : 'noop',
+    eventDriven: true,
+    branchEvents,
+    depth: layers.length,
+    maxDepth: MAX_DEPTH,
+    branchCount: branchIds.length,
+    activeBranchCount: activeBranchIds.length,
+    groupedTeams: grouped,
+    chief,
+    layers,
+    omitted,
+    compression: {
+      perLayer: [
+        {
+          level: 'branch',
+          inputBytes: presentBytes,
+          outputBytes: branchBytes,
+          ratio: branchBytes > 0 ? Number((presentBytes / branchBytes).toFixed(3)) : null,
+          // A one-node branch cannot carry 3x because BranchReport has mandatory
+          // evidence/health fields. Mark that explicitly instead of skipping the
+          // layer silently; validateHierarchyReview still enforces the 3x rule for
+          // every branch whose raw slice is large enough.
+          smallBranch: presentBytes < BRANCH_SMALL_INPUT_BYTES && presentBytes < branchBytes * LAYER_COMPRESSION,
+          omitted: branchOmitted,
+        },
+        {
+          level: 'lead',
+          inputBytes: branchBytes,
+          outputBytes: leadBytes,
+          ratio: leadBytes > 0 ? Number((branchBytes / leadBytes).toFixed(3)) : null,
+          maxBytes: leadLimit,
+          omitted: leadCompressed.omitted,
+        },
+        {
+          level: 'chief',
+          inputBytes: leadBytes,
+          outputBytes: chiefBytes,
+          ratio: chiefBytes > 0 ? Number((leadBytes / chiefBytes).toFixed(3)) : null,
+          maxBytes: chiefLimit,
+          omitted: chiefCompressed.omitted,
+        },
+      ],
+      omitted: { lead: leadCompressed.omitted, chief: chiefCompressed.omitted },
+    },
+    coverage: {
+      completed,
+      coveredCompleted,
+      ratio: completed > 0 ? Number((coveredCompleted / completed).toFixed(3)) : 1,
+    },
+    evidenceChain: reports.flatMap((report) => report.evidence),
+    createdBy: 'lab-lead',
+    ratifiedBy: null,
+    reports,
+    teams,
+    escalations,
+    nodes: present,
+  };
+}
+
+
+
+
+/** C2: one lead cannot escalate without bound in one review epoch. */
+export function escalationQuota({ project = {}, leadId = 'lab-lead', epoch = 1, limit = null } = {}) {
+  const configured = Number(project?.config?.maxEscalationsPerEpoch ?? project?.config?.migration?.maxEscalationsPerEpoch);
+  const max = Math.max(1, Number.isFinite(limit) ? limit : (Number.isFinite(configured) && configured > 0 ? configured : 3));
+  const rows = (Array.isArray(project.reviewEscalations) ? project.reviewEscalations : [])
+    .filter((row) => row && row.leadId === leadId && String(row.epoch) === String(epoch));
+  return { leadId, epoch: String(epoch), used: rows.length, limit: max, allowed: rows.length < max, remaining: Math.max(0, max - rows.length) };
+}
+
+/** C2: escalation-rate monitoring has explicit alert/tighten codes. */
+export function escalationRate({ escalations = [], intents = [], alertAt = 0.25, tightenAt = 0.5 } = {}) {
+  const count = escalations.length;
+  const denominator = Math.max(0, intents.length);
+  const ratio = denominator > 0 ? Number((count / denominator).toFixed(3)) : 0;
+  const status = ratio >= tightenAt ? 'tighten' : ratio >= alertAt ? 'alert' : 'normal';
+  return {
+    escalations: count,
+    intents: denominator,
+    ratio,
+    status,
+    code: status === 'normal' ? null : status === 'alert' ? 'escalation_rate_alert' : 'escalation_rate_tighten',
+    alertAt,
+    tightenAt,
+  };
+}
+
+const getPath = (obj, path) => path.split('.').reduce((current, key) => (current && typeof current === 'object' ? current[key] : undefined), obj);
+
+export const CHILD_VOTE_WINDOW_MS = 60 * 60_000;
+
+/**
+ * C8/Round 41: the lead's child-creation budget is a rolling 60-minute quota.
+ * Return the window state, not just pass/fail, so prompts, rejection text and
+ * the auto driver can all talk about the same reset instant.
+ */
+export function childVoteQuota({ project = {}, expertId = 'lab-lead', now = Date.now() }) {
+  const votes = Array.isArray(project.childVotes) ? project.childVotes : [];
+  const sameExpert = votes.filter((vote) => vote.expertId === expertId);
+  const rosterConfig = Array.isArray(project.config?.experts) ? null : project.config?.experts;
+  const descriptorBudget = getExpertDescriptor(expertId)?.budget ?? {};
+  // A project override (`expert_update` -> project.expertOverrides) is the only
+  // per-project way to raise this quota — `config.expertsVotesPerHour` is dropped
+  // by normalizeConfig, so the override must be consulted here or the setting is
+  // displayed by `expert_list` and silently ignored by the throttle.
+  const overrideBudget = project?.expertOverrides?.[expertId]?.budget ?? null;
+  const limit = Math.max(1, Number(
+    project.config?.expertsVotesPerHour
+    ?? rosterConfig?.votesPerHour
+    ?? overrideBudget?.childVotesPerHour
+    ?? descriptorBudget.childVotesPerHour
+    ?? 50,
+  ));
+  const hourAgo = now - CHILD_VOTE_WINDOW_MS;
+  const recent = sameExpert
+    .filter((vote) => Number(vote.at) >= hourAgo)
+    .sort((a, b) => Number(a.at) - Number(b.at));
+  const used = recent.length;
+  const remaining = Math.max(0, limit - used);
+  const oldest = recent[0] ?? null;
+  const resetsAt = used >= limit && oldest ? Math.max(now, Number(oldest.at) + CHILD_VOTE_WINDOW_MS) : null;
+  const resetsInMs = resetsAt === null ? null : Math.max(0, resetsAt - now);
+  return {
+    expertId,
+    limit,
+    maxPerHour: limit,
+    windowMs: CHILD_VOTE_WINDOW_MS,
+    windowMinutes: 60,
+    used,
+    remaining,
+    oldestVoteAt: oldest ? Number(oldest.at) : null,
+    resetsAt,
+    resetsInMs,
+  };
+}
+
+/** C8: child creation is a vote only when dedupe/budget/quota pass. */
+export function childVoteWeight({ project = {}, nodes = [], parent = null, child = null, expertId = 'lab-lead', now = Date.now() }) {
+  const votes = Array.isArray(project.childVotes) ? project.childVotes : [];
+  const sameExpert = votes.filter((vote) => vote.expertId === expertId);
+  const sameTarget = sameExpert.filter((vote) => vote.parentId === parent?.id && vote.nodeId === child?.id);
+  if (sameTarget.length > 0) return { weight: 0, reason: 'same_expert_same_node', quota: childVoteQuota({ project, expertId, now }) };
+  const quota = childVoteQuota({ project, expertId, now });
+  if (quota.used >= quota.limit) return { weight: 0, reason: 'quota_exceeded', quota };
+  const prompt = text(child?.prompt, 500);
+  const duplicate = (nodes || []).some((node) => node && node.id !== child?.id && node.id !== child?.replacesNodeId && !node.archivedAt
+    && ((prompt && node.promptHash && child?.promptHash && node.promptHash === child.promptHash)
+      || (text(node.title, 200) === text(child?.title, 200) && text(node.prompt, 500) === prompt)));
+  if (duplicate) return { weight: 0, reason: 'duplicate', quota };
+  return { weight: 1, reason: 'counted', quota, vote: { expertId, parentId: parent?.id ?? null, nodeId: child?.id ?? null, at: now, weight: 1 } };
+}
+
+/** Validate depth<=3 and each layer >=3x compression. */
+export function validateHierarchyReview(review, nodes = review?.nodes ?? []) {
+  const errors = [];
+  if (!review || typeof review !== 'object') return ['review missing'];
+  if (review.branchCount === 0 && (review.compression?.perLayer ?? []).every((layer) => layer.inputBytes <= 2)) return errors;
+  if (review.depth > MAX_DEPTH) errors.push(`depth ${review.depth} exceeds ${MAX_DEPTH}`);
+  if (review.chief?.count !== 1) errors.push('exactly one chief is required');
+  const chain = Array.isArray(review.evidenceChain) ? review.evidenceChain : [];
+  if (chain.length > 0) errors.push(...validateEvidencePointers(chain, nodes, { requireQuote: false }));
+  for (const layer of review.compression?.perLayer ?? []) {
+    if (layer.level === 'branch' && layer.smallBranch === true && layer.inputBytes < BRANCH_SMALL_INPUT_BYTES) {
+      if (layer.outputBytes > BRANCH_BYTES_LIMIT) errors.push(`branch report ${layer.outputBytes} exceeds the ${BRANCH_BYTES_LIMIT} byte bound`);
+      continue;
+    }
+    if (layer.level === 'branch' && layer.smallBranch === true) {
+      errors.push(`branch smallBranch claim is invalid for ${layer.inputBytes} input bytes`);
+      continue;
+    }
+    if (layer.inputBytes > 0 && !(layer.ratio >= LAYER_COMPRESSION)) errors.push(`${layer.level} compression ${layer.ratio} is below ${LAYER_COMPRESSION}x`);
+  }
+  return errors;
+}
+
+export function descriptorForLevel(level) {
+  return HIERARCHY_DESCRIPTORS.find((descriptor) => descriptor.level === level) ?? null;
+}
+
+export function levelOfExpert(expertId) {
+  return LEVEL_BY_ID.get(expertId) ?? null;
+}
+
+// Round 33: candidate identity/consumption is part of the hierarchy review
+// surface so callers do not have to import an implementation module directly.
+export {
+  MAX_CANDIDATES,
+  MAX_CONSUMPTIONS,
+  buildBranchCandidateQueue,
+  candidateNoProposalReason,
+  candidateSkipReason,
+  candidateStats,
+} from './candidates.js';

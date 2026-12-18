@@ -1,0 +1,422 @@
+/**
+ * Kernel policy: the single source of truth for "who may do what".
+ *
+ * Two surfaces share this module so they cannot drift:
+ *   1. the agent tool (`metainfer_lab`): a per-preset action allowlist. This is
+ *      the fix for docs/issues/0001-agent-tool-scope-drift.md — a worker or an
+ *      advisor that calls `start_node` / `delete_project` / `auto_stop` gets
+ *      `forbidden_action`, not the full 49-action surface.
+ *   2. dispatch: experts may propose, never dispatch (G4); only the dispatcher,
+ *      the system and a human may take the commit point.
+ *
+ * The actor is derived from the DSH session (`exec.agent.session.header.meta.
+ * agentPreset`), never from model-supplied arguments: a model cannot promote
+ * itself by writing `preset: "standard"` into the tool call.
+ *
+ * Pure functions only; no I/O.
+ */
+import { issueActorKeyForRegistration } from './actors.js';
+
+
+/** Coarse capability of every action. Used by policy tables and by the UI. */
+export const ACTION_CATALOG = Object.freeze({
+  // read
+  projects: 'read',
+  status: 'read',
+  state: 'read',
+  get_node: 'read',
+  dashboard_get: 'read',
+  models: 'read',
+  cluster: 'read',
+  cluster_config: 'read',
+  validate_model: 'read',
+  node_files: 'read',
+  transcript: 'read',
+  runs: 'read',
+  run: 'read',
+  replay: 'read',
+  auto_status: 'read',
+  health: 'read',
+  dag_map: 'read',
+  dag_query: 'read',
+  dag_walk: 'read',
+  dag_get: 'read',
+  dag_diff: 'read',
+  ledger_read: 'read',
+  status_facts: 'read',
+  metrics: 'read',
+  resource_status: 'read',
+  explain_node: 'read',
+  trace_explain: 'read',
+  changes_since: 'read',
+  wal_query: 'read',
+  wal_latest: 'read',
+  nodes_page: 'read',
+  disk_report: 'read',
+  disk_prune: 'write',
+  events_page: 'read',
+  runs_page: 'read',
+  review_claims: 'read',
+  observe: 'read',
+  disputes: 'read',
+  dispute_open: 'write',
+  arbitrate: 'control',
+  // project / node writes
+  create_project: 'write',
+  update_project: 'write',
+  update_node: 'write',
+  successor: 'write',
+  create_merge: 'write',
+  finish_merge: 'write',
+  approve_node: 'write',
+  reject_node: 'write',
+  push_project: 'write',
+  compile_placement: 'write',
+  chat: 'write',
+  clear_chat: 'write',
+  copilot: 'write',
+  copilot_retune: 'write',
+  ledger_update: 'write',
+  intent_submit: 'write',
+  intent_list: 'read',
+  intent_withdraw: 'write',
+  curator_reset: 'control',
+  expert_list: 'read',
+  expert_recall: 'read',
+  curator_nominate: 'write',
+  curator_outcome: 'control',
+  set_priority: 'write',
+  resolve_high_review: 'write',
+  resident_open: 'write',
+  resident_call: 'write',
+  resident_close: 'write',
+  claim_review: 'write',
+  release_review: 'write',
+  // control (runtime / driver)
+  start_node: 'control',
+  cancel_node: 'control',
+  retry_node: 'control',
+  escalate_node: 'control',
+  message_node: 'control',
+  // `step` was the legacy manual Step cycle. It has no handler and no caller
+  // (neither host nor client references it) — leaving it here made the policy
+  // catalog advertise an action the tool enum cannot reach.
+  dispatch_once: 'control',
+  auto_start: 'control',
+  auto_stop: 'control',
+  auto_resume: 'control',
+  advance_migration: 'control',
+  dashboard_update: 'control',
+  dashboard_refresh: 'control',
+  dashboard_chat: 'control',
+  dashboard_layout: 'control',
+  expert_create: 'control',
+  expert_delete: 'control',
+  expert_hire: 'control',
+  expert_invite: 'control',
+  expert_update: 'control',
+  expert_rollback: 'control',
+  expert_drain: 'control',
+  expert_fire: 'control',
+  // destructive / cross-project
+  delete_project: 'danger',
+  cluster_config_update: 'danger',
+  // intake
+  intake_read: 'read',
+  intake_patch: 'write',
+  intake_ready: 'write',
+  intake_start: 'write',
+  intake_message: 'write',
+  intake_confirm: 'write',
+  intake_discard: 'write',
+});
+
+/** All action ids, sorted for stable schemas and error messages. */
+export const ALL_ACTIONS = Object.freeze(Object.keys(ACTION_CATALOG).sort());
+
+const READ = ALL_ACTIONS.filter((action) => ACTION_CATALOG[action] === 'read');
+const DAG = Object.freeze(['dag_map', 'dag_query', 'dag_walk', 'dag_get', 'dag_diff', 'ledger_read', 'resource_status']);
+const EXPERT_PROPOSE = Object.freeze(['claim_review', 'release_review', 'review_claims', 'ledger_update', 'intent_submit', 'intent_withdraw', 'observe', 'disputes', 'dispute_open']);
+
+/**
+ * Smallest safe surface for a preset that is not listed below (default-deny).
+ *
+ * An unlisted preset used to inherit the full 77-action surface, which is how a
+ * `lab-chat` session could call `delete_project`. The fallback is now explicit
+ * read-only navigation: project/state summaries, DAG reads and the review claim
+ * board. Anything else is forbidden until the preset gets a named policy.
+ */
+export const DEFAULT_PRESET_ACTIONS = Object.freeze([
+  'projects',
+  'status',
+  'state',
+  'get_node',
+  'dashboard_get',
+  'dag_map',
+  'dag_query',
+  'dag_walk',
+  'dag_get',
+  'dag_diff',
+  'ledger_read',
+  'status_facts',
+  'metrics',
+  'health',
+  'review_claims',
+  'resource_status',
+]);
+
+/**
+ * Preset -> allowlist. A preset missing from this table is **denied by default**
+ * (`DEFAULT_PRESET_ACTIONS`), never the global list. The only actor that keeps
+ * the full surface is one with no preset at all: the operator UI/human session,
+ * which is trusted because it is not model output. Every role that can run
+ * arbitrary model output must appear here.
+ */
+export const PRESET_POLICIES = Object.freeze({
+  'lab-worker': Object.freeze({
+    kind: 'worker',
+    allowed: Object.freeze([...READ, ...DAG]),
+    note: 'workers read state and navigate the DAG; they never change the lab',
+  }),
+  'lab-advisor': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, ...EXPERT_PROPOSE, 'ledger_update', 'resident_open', 'resident_call', 'resident_close']),
+    note: 'experts propose through intents and the ledger; they never start, cancel or delete',
+  }),
+  'lab-reviewer': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, ...EXPERT_PROPOSE, 'ledger_update']),
+    note: 'reviewers propose through intents and the ledger',
+  }),
+  // The generic hired expert (custom proposer/reviewer descriptors resolve to
+  // this preset, see host/role-presets.js ROLE_PRESETS.expert). It was declared
+  // in presets.patch.yml without a policy row, so it silently fell back to
+  // DEFAULT_PRESET_ACTIONS and could not use the propose/intent surface its own
+  // descriptors advertise. Same surface as a reviewer, plus a resident session.
+  'lab-expert': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, ...EXPERT_PROPOSE, 'ledger_update', 'resident_open', 'resident_call', 'resident_close']),
+    note: 'hired experts propose through intents and the ledger; they never start, cancel or delete',
+  }),
+  'lab-branch': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, 'resident_open', 'resident_call', 'resident_close']),
+    note: 'branch reviewers compress one subtree through a resident read session; they never write the DAG',
+  }),
+  'lab-lead': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, ...EXPERT_PROPOSE, 'ledger_update', 'resident_open', 'resident_call', 'resident_close']),
+    note: 'leads materialize proposals through intents and use a resident session for multi-step work',
+  }),
+  'lab-curator': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, ...EXPERT_PROPOSE, 'curator_nominate']),
+    note: 'the curator may only nominate; Host applies any close',
+  }),
+  'lab-chief': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, ...EXPERT_PROPOSE, 'ledger_update', 'approve_node', 'reject_node', 'resolve_high_review', 'resident_open', 'resident_call', 'resident_close']),
+    note: 'the chief arbitrates proposals; it cannot start or cancel runs',
+  }),
+  // Stage 5.3.14: an arbiter can observe and resolve one dispute. It has no
+  // runtime or DAG-write action, so arbitration cannot become execution.
+  'lab-arbiter': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([...READ, ...DAG, 'observe', 'disputes', 'arbitrate']),
+    note: 'the arbiter observes and resolves disputes; it cannot start, cancel or delete',
+  }),
+  'lab-scheduler': Object.freeze({
+    kind: 'system',
+    allowed: Object.freeze([...READ, ...DAG]),
+    note: 'ordering is deterministic code; the scheduler prompt is a planning aid',
+  }),
+  'lab-gc': Object.freeze({
+    kind: 'system',
+    allowed: Object.freeze([...READ, 'node_files', 'transcript']),
+    note: 'post-mortem reads only',
+  }),
+  'lab-intake': Object.freeze({
+    kind: 'system',
+    allowed: Object.freeze(['projects', 'intake_read', 'intake_patch', 'intake_ready', 'intake_start', 'intake_message', 'intake_confirm', 'intake_discard', 'dag_map', 'dag_query']),
+    note: 'the intake session may only edit its own draft',
+  }),
+  'lab-controller': Object.freeze({
+    kind: 'system',
+    allowed: Object.freeze([...READ, ...DAG]),
+    note: 'the controller root belongs to the UI; it hosts sessions instead of acting',
+  }),
+  'lab-chat': Object.freeze({
+    kind: 'expert',
+    allowed: Object.freeze([
+      ...READ,
+      ...DAG,
+      'update_node',
+      'successor',
+      'approve_node',
+      'reject_node',
+      'ledger_update',
+      'set_priority',
+      'intent_submit',
+    ]),
+    note: 'the copilot may discuss and edit planned work, but never starts, cancels or deletes',
+  }),
+  'lab-merge': Object.freeze({
+    kind: 'worker',
+    allowed: Object.freeze([...READ, ...DAG]),
+    note: 'the merge agent edits files in its worktree; the Host commits, so it needs no lab writes',
+  }),
+  'lab-dashboard': Object.freeze({
+    kind: 'worker',
+    allowed: Object.freeze([...READ, ...DAG, 'metrics', 'status_facts']),
+    note: 'the dashboard collector is strictly read-only',
+  }),
+});
+
+/** Actor kinds used by the kernel. Mirrors executor's ACTOR_KINDS. */
+export const ACTOR_KIND = Object.freeze({
+  HUMAN: 'human',
+  EXPERT: 'expert',
+  DISPATCHER: 'dispatcher',
+  MCP: 'mcp',
+  SYSTEM: 'system',
+  CHIEF: 'chief',
+  LEGACY: 'legacy',
+});
+
+/**
+ * A session/human/system registration. `actorKey` is the opaque identity and is
+ * always minted by the Host registry; `id` is display data only. Any
+ * caller-supplied key (input, session, or header/meta) throws a typed
+ * ActorKeyError instead of being ignored or treated as a credential.
+ */
+export function actorForSession(input = {}) {
+  const preset = typeof input.agentPreset === 'string' && input.agentPreset ? input.agentPreset : null;
+  const policy = preset ? PRESET_POLICIES[preset] : null;
+  // An unlisted preset is untrusted model output, not the human operator: it is
+  // actor kind LEGACY so the dispatch authorization paths deny it too.
+  const fallbackKind = preset ? ACTOR_KIND.LEGACY : ACTOR_KIND.HUMAN;
+  const kind = input.kind ?? (policy?.kind === 'expert' ? ACTOR_KIND.EXPERT : (policy ? ACTOR_KIND.SYSTEM : fallbackKind));
+  const rawId = typeof input.sessionId === 'string' && input.sessionId ? input.sessionId : (preset ?? 'human');
+  const session = input.session && typeof input.session === 'object' ? input.session : null;
+  const actorKey = issueActorKeyForRegistration({
+    ...input,
+    ...(session ? { session } : {}),
+    sessionId: rawId,
+  });
+  return Object.freeze({
+    kind,
+    id: rawId,
+    actorKey,
+    preset,
+  });
+}
+
+/**
+ * Extract the actor from a DSH tool execution. The session header is the only
+ * trusted source of the preset; `exec` may be absent in offline tests.
+ * @param {object} exec ToolRunContext
+ */
+export function actorFromToolExecution(exec) {
+  const session = exec?.agent?.session;
+  const meta = session?.header?.meta ?? session?.meta ?? null;
+  const explicitKind = typeof exec?.kind === 'string' && exec.kind ? exec.kind : null;
+  // Internal Host callers may pass a bare `{ kind, id }` execution descriptor
+  // instead of a DSH agent session. Honor that identity: treating it as a
+  // sessionless human is how an automatic high-review policy was attributed to
+  // a human operator in the audit trail.
+  if (!session && explicitKind) {
+    const sessionId = typeof exec.id === 'string' && exec.id
+      ? exec.id
+      : (typeof exec.sessionId === 'string' && exec.sessionId ? exec.sessionId : explicitKind);
+    return actorForSession({
+      kind: explicitKind,
+      agentPreset: typeof exec.preset === 'string' ? exec.preset : undefined,
+      sessionId,
+      session,
+      actorKey: exec.actorKey,
+      meta: exec.meta,
+    });
+  }
+  return actorForSession({
+    ...(explicitKind ? { kind: explicitKind } : {}),
+    agentPreset: meta?.agentPreset,
+    sessionId: typeof session?.id === 'string' ? session.id : undefined,
+    session,
+    actorKey: meta?.actorKey ?? session?.actorKey,
+    meta,
+  });
+}
+
+/** @returns {boolean} whether the action names a known action. */
+export function isKnownAction(action) {
+  return Object.prototype.hasOwnProperty.call(ACTION_CATALOG, action);
+}
+
+/** @returns {string[]} the actions this actor may call, sorted. */
+export function allowedActions(actor) {
+  const preset = actor?.preset;
+  if (!preset) return ALL_ACTIONS; // trusted operator/UI session
+  const policy = PRESET_POLICIES[preset];
+  // READ and DAG overlap; dedupe so `forbidden_action.allowed` is clean.
+  return [...new Set(policy ? policy.allowed : DEFAULT_PRESET_ACTIONS)].sort();
+}
+
+/**
+ * Authorize one agent-tool action.
+ * @param {{kind: string, id: string, preset?: string|null}} actor
+ * @param {string} action
+ * @returns {{ok: true} | {ok: false, code: string, message: string, allowed: string[]}}
+ */
+export function authorizeAction(actor, action) {
+  const allowed = allowedActions(actor);
+  if (!isKnownAction(action)) {
+    return { ok: false, code: 'unknown_action', message: `unknown action "${String(action)}"`, allowed };
+  }
+  if (!allowed.includes(action)) {
+    return {
+      ok: false,
+      code: 'forbidden_action',
+      message: `action "${action}" is not available to ${actor?.preset ? `preset ${actor.preset}` : 'this actor'}; allowed actions: ${allowed.join(', ')}`,
+      allowed,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Dispatch authorization (G4: experts only propose). The envelope calls this
+ * before taking the commit point.
+ * @param {object} actor
+ * @param {string} action `dispatch.start` | `dispatch.preempt` | `dispatch.release` | `dispatch.defer`
+ * @param {object} [target]
+ */
+export function authorizeDispatch(actor, action, target = {}) {
+  const kind = actor?.kind;
+  if (kind === ACTOR_KIND.EXPERT) {
+    return { ok: false, code: 'forbidden_dispatch', message: 'experts may propose but never dispatch (G4)' };
+  }
+  if (action === 'dispatch.start') {
+    if (kind !== ACTOR_KIND.DISPATCHER && kind !== ACTOR_KIND.SYSTEM && kind !== ACTOR_KIND.HUMAN) {
+      return { ok: false, code: 'forbidden_dispatch', message: `actor kind ${kind} may not start nodes` };
+    }
+    const node = target?.node;
+    if (node && node.status !== 'planned') {
+      return { ok: false, code: 'not_runnable', message: `node is ${node.status}` };
+    }
+    return { ok: true };
+  }
+  if (action === 'dispatch.preempt') {
+    return kind === ACTOR_KIND.HUMAN || kind === ACTOR_KIND.SYSTEM
+      ? { ok: true }
+      : { ok: false, code: 'forbidden_dispatch', message: 'preemption requires a human or system actor' };
+  }
+  if (action === 'dispatch.release' || action === 'dispatch.defer') {
+    return kind === ACTOR_KIND.DISPATCHER || kind === ACTOR_KIND.SYSTEM
+      ? { ok: true }
+      : { ok: false, code: 'forbidden_dispatch', message: 'only the dispatcher manages holds and leases' };
+  }
+  return { ok: false, code: 'forbidden_dispatch', message: `unknown dispatch action ${String(action)}` };
+}
+
+/** The object the dispatch envelope expects. */
+export const DISPATCH_POLICY = Object.freeze({ authorize: authorizeDispatch });
