@@ -1,175 +1,175 @@
-# 01 · 架构与领域模型
+# 01 · Architecture and domain model
 
-> 本文是 MVP 的「系统为什么这样设计」。所有 DSH API 结论均来自本机安装的 DSH 源码/类型（`$DSH_INSTALL/node_modules/@deepseek-ai/`），
-> 文中以「证据」标注；实现时必须再以 `cordis_inspect_query` 复核一次。
-
----
-
-## 1. 目标与设计立场
-
-**目标**：把 DSH 变成科研实验 IDE —— 以 **动态 DAG** 组织实验，每个节点绑定 **git worktree + subagent 会话**，
-由 **专家组 Agent** 生长 DAG、**调度 Agent** 分配资源，用户通过 **手动挡（Step）/ 自动挡** 推进，并保留清晰的迭代历史。
-
-四条设计立场：
-
-1. **Host 是唯一权威**。DAG 结构、节点状态、资源账本、Git 操作全部由 Host 插件完成；Client 只渲染和发送「意图」；
-   LLM Agent 只产出「提案/执行结果」，任何提案都要经过 Host 的 schema + 业务规则校验才能落地。Agent 越权不了。
-2. **Git 是历史的事实来源**。节点完成即 commit，节点封存即打 tag；DAG 只是指向这些 commit 的索引。即使插件数据损坏，
-   实验历史仍可用 `git log --all --graph` 审计。
-3. **执行是事件驱动的，不是轮询的**。子代理完成有 promise（`activation.result`）和 durable 事件（`turn/end`）；
-   自动挡由「状态变化 + 定时兜底」触发，而不是死循环空转。
-4. **默认安全**。重启后自动挡默认暂停；自动循环有预算与空转熔断；子代理的审批策略被固定为 `never`（不能弹窗、不能自行提权）；
-   worker 的资源需求是「调度依据」，真实资源隔离留给 v2（GPU 配额/容器）。
-
-**非目标（MVP 明确不做）**：多仓库/远程仓库、多父节点语义合并、真实 GPU 隔离、多用户协作、专家组多 Agent 对抗、
-拖拽编辑 DAG、跨进程执行器、节点级自定义工具。
+> This doc is the MVP's "why the system is designed this way". All DSH API conclusions come from the locally installed DSH source/types (`$DSH_INSTALL/node_modules/@deepseek-ai/`),
+> marked as "evidence" in the text; they must be re-checked once more with `cordis_inspect_query` at implementation time.
 
 ---
 
-## 2. 核心概念
+## 1. Goals and design stance
 
-| 术语 | 定义 |
+**Goal**: turn DSH into a research experiment IDE: organize experiments as a **dynamic DAG**, bind each node to a **git worktree + subagent session**,
+let the **expert-panel agent** grow the DAG and the **scheduler agent** allocate resources, let the user advance with **manual (Step) / auto** mode, and keep a clear iteration history.
+
+Four design stances:
+
+1. **The Host is the sole authority**. DAG structure, node state, the resource ledger and Git operations are all done by the Host plugin; the Client only renders and sends "intents";
+   LLM agents only produce "proposals/execution results", and every proposal must pass the Host's schema + business-rule validation before it lands. Agents cannot overstep.
+2. **Git is the source of truth for history**. A node commits on completion and gets a tag on sealing; the DAG is only an index pointing at those commits. Even if plugin data is corrupted,
+   the experiment history can still be audited with `git log --all --graph`.
+3. **Execution is event-driven, not polled**. Subagent completion has a promise (`activation.result`) and a durable event (`turn/end`);
+   auto mode is triggered by "state changes + a timer fallback", not by spinning in a busy loop.
+4. **Safe by default**. Auto mode is paused by default after a restart; the auto loop has budgets and an idle circuit breaker; the subagents' approval policy is fixed at `never` (no popups, no self-escalation);
+   worker resource needs are a "scheduling basis", and real resource isolation is left to v2 (GPU quotas/containers).
+
+**Non-goals (explicitly not in the MVP)**: multiple/remote repos, multi-parent semantic merges, real GPU isolation, multi-user collaboration, an adversarial multi-agent expert panel,
+drag-and-drop DAG editing, cross-process executors, per-node custom tools.
+
+---
+
+## 2. Core concepts
+
+| Term | Definition |
 |---|---|
-| **项目 Project** | 与一个 Git 仓库绑定的一次研究活动。有研究目标（brief）、资源池、角色模型、预算、手动/自动挡 |
-| **计划 DAG Plan** | 由节点和有向边组成的动态执行计划；边 = 「谁的结果启发了谁」 |
-| **节点 Node** | 一次实验 = 一段可编辑的提示词 + 一个独立 worktree + 一个 subagent 会话 + 一个可审计的 commit |
-| **活跃叶子 Active leaf** | `status=completed` 且还没有子节点的节点。可以双击继续对话，也可以被扇出 |
-| **封存 Sealed** | 节点一旦产生第一个子节点，即进入只读状态：worktree 打 tag 冻结、会话不可再输入。**封存不可逆**，但可以作为基版本继续分叉出更多子节点 |
-| **扇出 Fan-out** | 专家组在某个已完成节点上创建 1..N 个后继节点 |
-| **专家组 Advisor** | 全局评审 Agent，扫视叶子 + 最近祖先，提议后继节点；输出经 Host 校验后创建 |
-| **调度器 Scheduler** | 全局资源调度 Agent，在资源池与并发上限内决定哪些 `planned` 节点启动 |
-| **循环 Cycle** | 一次编排推进：reconcile → advisor pass → scheduler pass，记录一次 `CycleRecord` |
-| **手动挡 Step** | 点击一次按钮 = 执行一个循环 |
-| **自动挡 Auto** | 在事件触发下自动反复执行循环，受预算/熔断约束，可随时 Stop |
+| **Project** | One research effort bound to a Git repo. Has a research goal (brief), resource pools, role models, budgets, manual/auto mode |
+| **Plan DAG** | A dynamic execution plan made of nodes and directed edges; edge = "whose result inspired whom" |
+| **Node** | One experiment = an editable prompt + an independent worktree + a subagent session + an auditable commit |
+| **Active leaf** | A node with `status=completed` and no children yet. Can be double-clicked to continue the conversation, or fanned out |
+| **Sealed** | Once a node gets its first child it becomes read-only: the worktree is frozen with a tag and the session accepts no more input. **Sealing is irreversible**, but the node can still serve as a base version for more children |
+| **Fan-out** | The expert panel creates 1..N successors on a completed node |
+| **Advisor (expert panel)** | Global review agent that scans leaves + recent ancestors and proposes successor nodes; output is created after Host validation |
+| **Scheduler** | Global resource scheduling agent that decides which `planned` nodes start within resource pools and the concurrency limit |
+| **Cycle** | One orchestration step: reconcile → advisor pass → scheduler pass, recorded as one `CycleRecord` |
+| **Manual Step** | One button click = run one cycle |
+| **Auto** | Runs cycles repeatedly on events, bound by budgets/circuit breakers, can Stop at any time |
 
 ---
 
-## 3. 系统不变量（实现时逐条写成断言）
+## 3. System invariants (write each as an assertion when implementing)
 
-| # | 不变量 | 强制点 |
+| # | Invariant | Enforcement point |
 |---|---|---|
-| **I1** | 每个节点同一时刻至多一个活跃 subagent 会话（单写者） | Host 状态机 + 每项目互斥锁 |
-| **I2** | 每个节点有且仅有一个独立 git worktree；节点 worker 子会话必须由 **per-node anchor Agent**（`session.header.cwd = worktreePath`）派生，worker 的 `session.header.cwd` 必须等于该 worktree | NodeRunner 启动后校验 `child.session.header.cwd === worktreePath`（sandbox 边界取 header.cwd，不是 workingDirectory 投影） |
-| **I3** | 节点的 `baseCommit` 必须等于其（唯一）父节点封存时的 `headCommit`；根节点等于项目 `baseCommit` | NodeStore 创建时校验 |
-| **I4** | 节点一旦有**已批准**子节点即封存：worktree 打 tag、commit 冻结、会话只读；封存不可逆。**proposed（待确认）子节点不封存父节点**，父节点在审批期间仍可继续对话 | Seal 流程 + UI 只读 + 输入 API 校验 |
-| **I5** | 节点只做一件事：worker 一轮任务结束即停止；除用户显式继续对话外不再自转 | worker 提示词 + 会话结束即 commit |
-| **I6** | 只有 `status=completed` 的节点可以作为父节点（planned/running/failed/cancelled 不行）；proposed 不改变父节点状态 | advisor 输出校验 + 手动加后继校验 |
-| **I7** | 资源守恒：运行中节点 `needs` 之和 ≤ 资源池；运行节点数 ≤ `maxRunningNodes` | Host 硬校验，不信任 Agent |
-| **I8** | 同一父节点 + 相同提示词（规范化哈希）不重复建节点（含 proposed）；advisor 每轮 ≤ 3 个提案 | Host 去重 |
-| **I9** | 自动挡必须在预算内、重启后默认暂停、连续无进展会熔断 | Orchestrator |
-| **I10** | 封存节点的会话不可再接受消息；双击只能查看历史 | `sendNodeMessage` API 校验 + UI 禁用 |
-| **I11** | **提议 ≠ 封存**：`proposed` 节点没有 worktree/session，可编辑/批准/否决；批准时才 commit+tag 父节点并转 `planned`；否决则删除提案、父节点不受影响 | `node.approve` / `node.reject` API 校验 |
-| **I12** | **人工确认不阻塞**：调度器只从 `planned` 中选节点；存在待确认提案时，其他 running/planned 节点照常执行 | SchedulerRunner 输入过滤 |
-| **I13** | **超时终止是确定性的**：节点超时由 Host 的 watchdog 代码触发（定时器 + 墙钟扫描），不经过任何 LLM/Agent；终止动作 = 取消子代理 + kill 会话 jobs + 回收 OS 进程 + 释放资源账本，全部在 `finally` 中执行 | Watchdog/Reaper 实现；GC agent 不在关键路径上 |
-| **I14** | **终止必须可验证**：kill 后必须验证子代理不存活、worktree 下无残留进程、GPU 无匹配 PID、资源账本已释放；验证失败 → `needsAttention` + 自动挡暂停 + UI 告警 | Reaper 验证步骤；不通过不静默 |
-| **I15** | **善后 Agent 没有直接杀权限**：GC agent 只能通过 Host 提供的确定性工具（`lab_cleanup`）请求清理，实际 kill 仍由 Host 代码执行；GC 失败/超时不阻塞资源释放 | `lab-gc` preset 的 tool 白名单 |
+| **I1** | Each node has at most one active subagent session at a time (single writer) | Host state machine + per-project mutex |
+| **I2** | Each node has exactly one independent git worktree; the node's worker child session must be derived from a **per-node anchor agent** (`session.header.cwd = worktreePath`), and the worker's `session.header.cwd` must equal that worktree | NodeRunner checks `child.session.header.cwd === worktreePath` after start (the sandbox boundary comes from header.cwd, not the workingDirectory projection) |
+| **I3** | A node's `baseCommit` must equal the `headCommit` of its (single) parent at sealing time; the root equals the project `baseCommit` | Checked at NodeStore creation |
+| **I4** | A node is sealed once it has an **approved** child: worktree tagged, commit frozen, session read-only; sealing is irreversible. **proposed (pending) children do not seal the parent**, and the parent can still continue its conversation during approval | Seal flow + UI read-only + input API check |
+| **I5** | A node does one thing: the worker stops after one task round; it doesn't keep going on its own unless the user explicitly continues the conversation | worker prompt + commit at session end |
+| **I6** | Only nodes with `status=completed` can be parents (not planned/running/failed/cancelled); proposed doesn't change the parent's state | advisor output validation + manual successor validation |
+| **I7** | Resource conservation: sum of `needs` of running nodes ≤ resource pools; running node count ≤ `maxRunningNodes` | Host hard check, agents not trusted |
+| **I8** | Same parent + same prompt (normalized hash) never creates a duplicate node (incl. proposed); advisor ≤ 3 proposals per round | Host dedup |
+| **I9** | Auto mode must stay within budget, pause by default after restart, and trip the breaker on consecutive no-progress | Orchestrator |
+| **I10** | A sealed node's session accepts no more messages; double-click can only view history | `sendNodeMessage` API check + UI disabled |
+| **I11** | **Proposing ≠ sealing**: `proposed` nodes have no worktree/session and can be edited/approved/rejected; only on approval is the parent commit+tagged and the node moved to `planned`; rejection deletes the proposal and leaves the parent unaffected | `node.approve` / `node.reject` API checks |
+| **I12** | **Human confirmation doesn't block**: the scheduler only picks from `planned`; while pending proposals exist, other running/planned nodes execute as usual | SchedulerRunner input filtering |
+| **I13** | **Timeout termination is deterministic**: node timeouts are triggered by the Host's watchdog code (timer + wall-clock scan), never through any LLM/agent; termination = cancel the subagent + kill session jobs + reap OS processes + release the resource ledger, all in `finally` | Watchdog/Reaper implementation; the GC agent is not on the critical path |
+| **I14** | **Termination must be verifiable**: after a kill, verify the subagent is not alive, no processes remain under the worktree, no GPU PID matches, and the resource ledger is released; verification failure → `needsAttention` + auto mode paused + UI alert | Reaper verification step; never silent on failure |
+| **I15** | **The cleanup agent has no direct kill power**: the GC agent can only request cleanup through a deterministic tool provided by the Host (`lab_cleanup`), and the actual kill is still done by Host code; GC failure/timeout doesn't block resource release | Tool allow-list of the `lab-gc` preset |
 
-> 注：I4 中「继续分叉」与「冻结」不冲突 —— 冻结的是父节点的**工作目录与会话**，不是它在 DAG 中继续作为基版本被引用的能力。
-> 这正是「在旧 checkpoint 上开新实验分支」的科研语义。
+> Note: "continue forking" and "freezing" in I4 don't conflict: what is frozen is the parent's **working directory and session**, not its ability to keep being referenced as a base version in the DAG.
+> This is exactly the research semantics of "starting a new experiment branch from an old checkpoint".
 
 ---
 
-## 4. 总体架构
+## 4. Overall architecture
 
 ```
-┌──────────────────────────────────────────── DSH Web GUI (浏览器) ─────────────────────────────────────────┐
-│  MetaInfer Research Lab 全屏面板 (Client 插件)                                                                       │
-│  · DAG 画布 / 节点检查器 / 对话抽屉 / 模式开关 + Step / 活动日志 / 设置                                     │
-│  · 只做渲染与交互；每 1.5s 轮询状态，抽屉打开时轮询 transcript；所有写操作都是 POST 意图                      │
+┌──────────────────────────────────────────── DSH Web GUI (browser) ────────────────────────────────────────┐
+│  MetaInfer Research Lab full-screen panel (Client plugin)                                                  │
+│  · DAG canvas / node inspector / chat drawer / mode switch + Step / activity log / settings               │
+│  · Only renders and interacts; polls state every 1.5s and the transcript while the drawer is open; all writes are POSTed intents │
 └───────────────────────────────────────┬──────────────────────────────────────────────────────────────────┘
                                         │ same-origin fetch  /api/metainfer-research-lab/*
                                         ▼
-┌──────────────────────────────────────── Host 插件 ctx.metainferLab ────────────────────────────────────────┐
+┌──────────────────────────────────────── Host plugin ctx.metainferLab ──────────────────────────────────────┐
 │                                                                                                            │
 │  ┌──────────────┐   ┌──────────────────┐   ┌────────────────────────┐   ┌──────────────────────────────┐  │
 │  │ ProjectStore │   │  GitEngine       │   │  Orchestrator          │   │  NodeRunner                  │  │
-│  │ storageDomain│   │  git worktree /  │   │  manual Step / auto    │   │  worktree + subagent 生命周期 │  │
-│  │ 状态 + 事件   │   │  commit / tag     │   │  cycle + 预算 + 互斥   │   │  完成→commit→release→seal    │  │
+│  │ storageDomain│   │  git worktree /  │   │  manual Step / auto    │   │  worktree + subagent lifecycle │  │
+│  │ state + events│  │  commit / tag     │   │  cycle + budget + mutex│   │  done→commit→release→seal    │  │
 │  └──────────────┘   └──────────────────┘   └───────────┬────────────┘   └──────────────┬───────────────┘  │
 │                                                        │                               │                  │
 │                       ┌────────────────────────────────┴───────────────┐               │                  │
 │                       │ AdvisorRunner            SchedulerRunner      │               │                  │
-│                       │ (spawn 子代理, outputSchema) (spawn 子代理)    │               │                  │
+│                       │ (spawn subagent, outputSchema) (spawn subagent) │               │                  │
 │                       └────────────────────────────────┬───────────────┘               │                  │
 │                                                        │                               │                  │
 │  ┌─────────────────────────────────────────────────────┴───────────────────────────────┴───────────────┐  │
-│  │ Agent 层级：                                                                                          │  │
-│  │  · Project Controller（每项目一个 root 会话，cwd=repoRoot；advisor/scheduler 的 parent）               │  │
-│  │  · Node Anchor（每节点一个 root 会话，cwd=节点 worktree；worker 的 parent，也是继续对话的 sender）      │  │
-│  │  · Worker / Advisor / Scheduler 都是 subagent activation（origin=subagent，DSH 侧栏不显示）           │  │
+│  │ Agent hierarchy:                                                                                      │  │
+│  │  · Project Controller (one root session per project, cwd=repoRoot; parent of advisor/scheduler)       │  │
+│  │  · Node Anchor (one root session per node, cwd=node worktree; parent of the worker, and sender for continued conversation) │  │
+│  │  · Worker / Advisor / Scheduler are all subagent activations (origin=subagent, not shown in DSH sidebar) │  │
 │  └──────────────────────────────────────────────────────────────────────────────────────────────────────┘  │
 │                                                                                                            │
 │  ┌───────────────┐   ┌──────────────────────┐   ┌──────────────────────┐   ┌───────────────────────────┐  │
 │  │ EventBridge   │   │ SessionReader        │   │ HttpRoutes           │   │ Config (cordis.patch.yml) │  │
-│  │ subagent/end, │   │ sessionQuery /       │   │ connection.fetch     │   │ 4 个 preset、资源默认值    │  │
-│  │ turn/end, ... │   │ sessions.derive      │   │ (同源 + 鉴权) + 命令分发│   │                           │  │
+│  │ subagent/end, │   │ sessionQuery /       │   │ connection.fetch     │   │ 4 presets, resource defaults │  │
+│  │ turn/end, ... │   │ sessions.derive      │   │ (same-origin + auth) + command dispatch │ │                │  │
 │  └───────────────┘   └──────────────────────┘   └──────────────────────┘   └───────────────────────────┘  │
 │                                                                                                            │
 │  ┌────────────────────────────────────────────┐   ┌────────────────────────────────────────────────────┐  │
-│  │ Watchdog / Reaper（纯代码，确定性）          │   │ GC Runner（善后 Agent，非关键路径）                 │  │
-│  │ deadline 扫描 → cancel/dispose Agent 树 →    │   │ 一次性 spawn lab-gc：postmortem + leftover 解释；   │  │
-│  │ kill jobs → 回收 OS 进程 → GPU 验证 →        │   │ 只能通过 lab_cleanup 触发确定性清理（I15）           │  │
-│  │ 释放资源 + 验证；不经过任何 LLM               │   │ 失败不阻塞资源释放                                   │  │
+│  │ Watchdog / Reaper (pure code, deterministic) │   │ GC Runner (cleanup agent, off the critical path)    │  │
+│  │ deadline scan → cancel/dispose agent tree →  │   │ one-shot spawn of lab-gc: postmortem + leftover explanation; │  │
+│  │ kill jobs → reap OS processes → GPU check →  │   │ can only trigger deterministic cleanup via lab_cleanup (I15) │  │
+│  │ release resources + verify; no LLM involved   │   │ failure doesn't block resource release              │  │
 │  └────────────────────────────────────────────┘   └────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
                                         │                          │
                               ┌─────────▼─────────┐      ┌─────────▼──────────┐
-                              │ DSH 核心服务       │      │ 用户 Git 仓库        │
-                              │ agents/subagents  │      │ · worktree/节点     │
+                              │ DSH core services  │      │ User Git repo        │
+                              │ agents/subagents  │      │ · worktree/node     │
                               │ storageDomain     │      │ · branch dshex/...  │
                               │ sandboxPolicy     │      │ · tag dshex/...     │
-                              │ sessionQuery      │      │ · 最终 commit        │
+                              │ sessionQuery      │      │ · final commits      │
                               └───────────────────┘      └────────────────────┘
 ```
 
-### 组件职责
+### Component responsibilities
 
-| 组件 | 职责 | 明确不做 |
+| Component | Responsibility | Explicitly does not |
 |---|---|---|
-| `ProjectStore` | 项目/节点/边/运行记录/事件日志的持久化与内存索引；每项目 `revision` | 不做任何 LLM 调用 |
-| `GitEngine` | repo 校验、worktree 增删查、commit、tag、diffstat、HEAD 校验；所有 git 命令统一出口 | 不做业务判断 |
-| `Orchestrator` | 手动 Step / 自动循环的状态机；资源账本；预算与熔断；每项目互斥 | 不直接写节点内容 |
-| `NodeRunner` | 节点启动→子代理→完成/失败→commit→释放资源→（必要时）封存 | 不决定启动谁 |
-| `AdvisorRunner` | 构造快照 → spawn advisor 子代理 → 校验输出 → 创建节点 | 不直接启动节点 |
-| `SchedulerRunner` | 构造快照 → spawn scheduler 子代理 → 校验输出 → 启动节点 | 不创建节点、不超资源 |
-| `Controller Agent` | 每项目一个 root Agent（cwd=repoRoot），作为 advisor/scheduler 的 `parent`；冷恢复时作为 sender | 不执行任务、不自动对话 |
-| `Node Anchor Agent` | 每节点一个 root Agent（cwd=worktree），作为 worker 的 `parent`；由它保证子会话的 sandbox 边界 = 该 worktree；继续对话时作为 `sendMessage` 的 sender | 不执行任务、不调用 LLM |
-| `Watchdog / Reaper` | 节点级硬超时的唯一执行者：deadline 扫描、确定性终止序列、进程/job/GPU 回收、验证与资源释放 | **不调用任何 LLM**；不决定业务下一步 |
-| `GC Runner` | 终止完成后异步 spawn `lab-gc`，产出 postmortem 与残留解释；通过 `lab_cleanup` 触发 Host 的确定性清理 | 不参与超时判定、不直接 kill、失败不阻塞 |
-| `WebRoutes` | REST 接口 + 同源校验；返回 JSON | 不做计算 |
-| `Client Panel` | DAG 渲染、编辑提示词、Step/模式、对话抽屉 | 不持有权威状态 |
+| `ProjectStore` | Persistence and in-memory indexes of projects/nodes/edges/run records/event log; per-project `revision` | Make any LLM calls |
+| `GitEngine` | Repo validation, worktree add/remove/list, commit, tag, diffstat, HEAD check; the single exit for all git commands | Make business decisions |
+| `Orchestrator` | State machine for manual Step / auto loop; resource ledger; budgets and circuit breakers; per-project mutex | Write node contents directly |
+| `NodeRunner` | Node start→subagent→complete/fail→commit→release resources→(when needed) seal | Decide whom to start |
+| `AdvisorRunner` | Build snapshot → spawn advisor subagent → validate output → create nodes | Start nodes directly |
+| `SchedulerRunner` | Build snapshot → spawn scheduler subagent → validate output → start nodes | Create nodes, exceed resources |
+| `Controller Agent` | One root agent per project (cwd=repoRoot), as the `parent` of advisor/scheduler; sender during cold resume | Run tasks, converse automatically |
+| `Node Anchor Agent` | One root agent per node (cwd=worktree), as the worker's `parent`; guarantees the child session's sandbox boundary = that worktree; the `sendMessage` sender when continuing the conversation | Run tasks, call the LLM |
+| `Watchdog / Reaper` | The sole executor of node-level hard timeouts: deadline scan, deterministic termination sequence, process/job/GPU reaping, verification and resource release | **Call any LLM**; decide the business next step |
+| `GC Runner` | After termination, asynchronously spawns `lab-gc`, producing a postmortem and leftover explanation; triggers the Host's deterministic cleanup via `lab_cleanup` | Take part in timeout decisions, kill directly, block on failure |
+| `WebRoutes` | REST interface + same-origin check; returns JSON | Compute |
+| `Client Panel` | DAG rendering, prompt editing, Step/mode, chat drawer | Hold authoritative state |
 
 ---
 
-## 5. 数据模型
+## 5. Data model
 
-DSH 的 `storageDomain` 只有 KV 表，没有二级索引；因此字段设计要「一次读全」，二级视图在内存里建。
+DSH's `storageDomain` has only KV tables with no secondary indexes, so fields are designed to "read everything at once", and secondary views are built in memory.
 
-### 5.1 表结构
+### 5.1 Table structure
 
-| 表 | key | value | 说明 |
+| Table | key | value | Notes |
 |---|---|---|---|
-| `projects` | `projectId` | `ProjectRecord` | 项目配置与 Git 绑定 |
-| `nodes` | `${projectId}__${nodeId}` | `NodeRecord` | 节点全量记录 |
-| `runs` | `${projectId}__${runId}` | `AgentRunRecord` | advisor / scheduler 每次运行的输入快照、输出、耗时 |
-| `cycles` | `${projectId}__${cycleId}` | `CycleRecord` | 每次循环的摘要（创建/启动/错误） |
-| `events` | `${projectId}__${seq padded}` | `LabEvent` | 追加式事件日志（保留最近 5000 条/项目，超出删最旧） |
+| `projects` | `projectId` | `ProjectRecord` | Project config and Git binding |
+| `nodes` | `${projectId}__${nodeId}` | `NodeRecord` | Full node record |
+| `runs` | `${projectId}__${runId}` | `AgentRunRecord` | Input snapshot, output and duration of each advisor / scheduler run |
+| `cycles` | `${projectId}__${cycleId}` | `CycleRecord` | Summary of each cycle (creates/starts/errors) |
+| `events` | `${projectId}__${seq padded}` | `LabEvent` | Append-only event log (keeps the latest 5000 per project, deleting the oldest beyond that) |
 
-**KV key 规则**：`per-record` 布局的 key 会成为文件名，必须匹配 `^[a-zA-Z0-9_-]+$`（不能含 `/`），
-所以用 `__` 拼接；聚合视图在打开项目时按 key 前缀扫描 `entries()` 并建内存索引。
+**KV key rule**: with the `per-record` layout, keys become file names and must match `^[a-zA-Z0-9_-]+$` (no `/`),
+so they are joined with `__`; aggregate views scan `entries()` by key prefix when a project opens and build in-memory indexes.
 
-Domain：`name: 'metainfer_research_lab'`（**必须匹配 `/^[a-z][a-z0-9_]*$/`，不能用连字符**）、`version: 1`、`layout: 'per-record'`；
-value schema 用 **`zod`** 定义（bundle 声明 `zod` 依赖；不使用 `@deepseek-ai/dsh-storage-domain` 的 `defineDomain` 助手，避免在 local bundle 里 import DSH 包）。
-表名同样受该正则约束（`projects`/`nodes`/`runs`/`cycles`/`events` 均合法）。
-持久化位置 `$DSH_HOME/storages/metainfer_research_lab/...`（DSH 的 JSON 存储后端；写入是原子重写）。
-**无 watch API**：同进程写完后自增 `project.revision`，Client 轮询 `revision` 判断是否重新拉取；`domain/changed` 事件仅作跨插件观察。
-**事件保留**：`events` 只保留最近 5000 条/项目（UI 活动流只需要近期）；节点/运行记录本身保存了完整结果，历史审计以 Git、nodes、runs 为准。
+Domain: `name: 'metainfer_research_lab'` (**must match `/^[a-z][a-z0-9_]*$/`, no hyphens**), `version: 1`, `layout: 'per-record'`;
+value schemas are defined with **`zod`** (the bundle declares the `zod` dependency; the `defineDomain` helper of `@deepseek-ai/dsh-storage-domain` is not used, to avoid importing DSH packages in a local bundle).
+Table names are bound by the same regex (`projects`/`nodes`/`runs`/`cycles`/`events` are all valid).
+Persistence location `$DSH_HOME/storages/metainfer_research_lab/...` (DSH's JSON storage backend; writes are atomic rewrites).
+**No watch API**: after a write in the same process, `project.revision` is incremented, and the Client polls `revision` to decide whether to refetch; the `domain/changed` event is only for cross-plugin observation.
+**Event retention**: `events` keeps only the latest 5000 per project (the UI activity stream only needs recent ones); node/run records themselves hold the full results, and history audits rely on Git, nodes and runs.
 
-### 5.2 类型定义（实现时落成 zod schema）
+### 5.2 Type definitions (become zod schemas at implementation)
 
 ```ts
-type ProjectId = string; // 'prj-xxxxxxxx'  (8 位 base36)
-type NodeId = string;    // 'n-0001'  (项目内递增，可读)
+type ProjectId = string; // 'prj-xxxxxxxx'  (8-char base36)
+type NodeId = string;    // 'n-0001'  (incrementing within the project, readable)
 type RunId = string;     // 'run-xxxxxxxx'
 type CycleId = string;   // 'cyc-xxxxxxxx'
 
@@ -180,35 +180,35 @@ interface ModelRef {
 }
 
 interface ProjectConfig {
-  resourcePools: Record<string, number>;      // { gpu: 2 }；键任意，Host 只做加总校验
-  maxRunningNodes: number;                     // 默认 min(4, 资源池能支撑值)
-  maxNodes: number;                            // 默认 60
-  nodeTimeoutMs: number;                       // 节点默认硬超时，默认 10min（600000）
-  maxNodeTimeoutMs: number;                    // 单节点允许选择的上限，默认 4h（14400000）
-  timeoutSweepMs: number;                      // watchdog 扫描周期，默认 1000ms
-  timeoutWarningRatio: number;                 // 软提醒阈值（如 0.8 = 剩余 20% 时提醒 worker），默认 0.8
-  models: { worker?: ModelRef; advisor?: ModelRef; scheduler?: ModelRef }; // 缺省用 profile 默认模型
-  prompts: { workerPrefix?: string; advisor?: string; scheduler?: string }; // 用户可覆盖
+  resourcePools: Record<string, number>;      // { gpu: 2 }; keys are arbitrary, the Host only checks sums
+  maxRunningNodes: number;                     // default min(4, what the resource pools can support)
+  maxNodes: number;                            // default 60
+  nodeTimeoutMs: number;                       // default node hard timeout, default 10min (600000)
+  maxNodeTimeoutMs: number;                    // the maximum a single node may choose, default 4h (14400000)
+  timeoutSweepMs: number;                      // watchdog scan period, default 1000ms
+  timeoutWarningRatio: number;                 // soft reminder threshold (e.g. 0.8 = remind the worker at 20% remaining), default 0.8
+  models: { worker?: ModelRef; advisor?: ModelRef; scheduler?: ModelRef }; // profile default model when omitted
+  prompts: { workerPrefix?: string; advisor?: string; scheduler?: string }; // user-overridable
   advisor: { maxProposalsPerPass: number; ancestorDepth: number;
-              acceptMode: 'auto' | 'confirm'; maxPendingProposals: number }; // 默认 3 / 2 / 'auto' / 20
+              acceptMode: 'auto' | 'confirm'; maxPendingProposals: number }; // defaults 3 / 2 / 'auto' / 20
   auto: { maxCycles: number; maxWallClockMs: number; idleCycleLimit: number;
-          debounceMs: number; cooldownMs: number };                        // 默认 50/6h/3/1500/5000
-  git: { authorName: string; authorEmail: string };                        // commit 兜底身份
+          debounceMs: number; cooldownMs: number };                        // defaults 50/6h/3/1500/5000
+  git: { authorName: string; authorEmail: string };                        // fallback commit identity
 }
 
 interface ProjectRecord {
   id: ProjectId;
   name: string;
-  brief: string;                              // 研究目标/假设，注入所有角色提示词
-  controllerSessionId: string;                // 项目控制器 root Agent 的会话 id（持久化，冷恢复用）
+  brief: string;                              // research goal/hypothesis, injected into every role's prompt
+  controllerSessionId: string;                // session id of the project controller root agent (persisted, for cold resume)
   repo: {
-    path: string;                             // 用户选择的仓库绝对路径
+    path: string;                             // absolute repo path chosen by the user
     gitDir: string;                           // git rev-parse --git-common-dir
     baseBranch: string;
     baseCommit: string;
-    worktreeRoot: string;                     // 插件管理的 worktree 根目录
+    worktreeRoot: string;                     // worktree root directory managed by the plugin
   };
-  mode: 'manual' | 'auto';                    // 持久化「用户选择」，不代表运行时 auto 正在跑
+  mode: 'manual' | 'auto';                    // persisted "user choice"; doesn't mean auto is currently running
   config: ProjectConfig;
   counters: { nextNodeSeq: number; nodes: number; cycles: number; eventSeq: number };
   revision: number;
@@ -218,55 +218,55 @@ interface ProjectRecord {
 interface NodeRecord {
   id: NodeId;
   projectId: ProjectId;
-  title: string;                              // ≤ 80 字
-  prompt: string;                             // 任务提示词，执行前可编辑
-  successCriteria?: string;                   // 完成标准（注入 worker 提示词，并用于报告校验）
+  title: string;                              // ≤ 80 chars
+  prompt: string;                             // task prompt, editable before execution
+  successCriteria?: string;                   // completion criteria (injected into the worker prompt and used to check the report)
   status: 'proposed' | 'planned' | 'running' | 'completed' | 'failed' | 'cancelled';
-  parentId: NodeId | null;                    // MVP 单父；类型保留改 string[] 的余地
-  proposal?: {                                // 仅 acceptMode='confirm' 时存在
-    runId: RunId;                             // 产生它的 advisor run
+  parentId: NodeId | null;                    // single parent in MVP; type leaves room to become string[]
+  proposal?: {                                // only present with acceptMode='confirm'
+    runId: RunId;                             // the advisor run that produced it
     rationale?: string;
     expectedInfoGain?: string;
     createdAt: number;
   };
-  approvedAt?: number;                        // proposed → planned 的时间
+  approvedAt?: number;                        // time of proposed → planned
   createdBy: 'user' | 'advisor' | 'seed';
   createdByRunId?: RunId;
   needs: Record<string, number>;              // { gpu: 1 }
-  timeboxMs: number;                          // 本节点单次执行的硬超时（默认项目 10min；创建时可改）
-  termination?: {                             // 超时/取消后的确定性终止记录（仅 Host 写）
+  timeboxMs: number;                          // hard timeout for one execution of this node (project default 10min; changeable at creation)
+  termination?: {                             // deterministic termination record after timeout/cancel (written only by the Host)
     kind: 'timeout' | 'cancel' | 'failure';
     requestedAt: number;
     killedAt?: number;
     killedPids?: number[];
     killedJobs?: string[];
     gpuFreed?: boolean;
-    verifiedClean: boolean;                   // 终止后是否验证过「无残留进程/GPU」
-    leftover?: string[];                      // 清理失败时留给 GC agent / 人工的线索
-    gcRunId?: RunId;                          // 善后 Agent 的运行记录
+    verifiedClean: boolean;                   // whether "no leftover processes/GPU" was verified after termination
+    leftover?: string[];                      // clues for the GC agent / a human when cleanup fails
+    gcRunId?: RunId;                          // run record of the cleanup agent
   };
   git: {
     branch: string;                           // dshex/<projectId>/<nodeId>
     worktreePath: string;                     // <worktreeRoot>/<projectId>/<nodeId>
     baseCommit: string;
-    headCommit?: string;                      // 最近一次成功 commit
-    tag?: string;                             // 封存时创建的 tag
+    headCommit?: string;                      // last successful commit
+    tag?: string;                             // tag created at sealing
     lastCommitAt?: number;
   };
-  sessionId?: string;                         // worker 子代理会话 id（节点对话/transcript 就来自它）
-  anchorSessionId?: string;                   // per-node anchor root Agent 的会话 id（worker 的 parent）
-  report?: NodeReport;                        // worker 结构化报告（首次执行）
-  reportText?: string;                        // 最近一次最终回复（兜底/后续轮次）
+  sessionId?: string;                         // worker subagent session id (the node conversation/transcript comes from it)
+  anchorSessionId?: string;                   // session id of the per-node anchor root agent (the worker's parent)
+  report?: NodeReport;                        // worker structured report (first run)
+  reportText?: string;                        // last final reply (fallback/later rounds)
   error?: { message: string; at: number; stage: 'start' | 'run' | 'commit' | 'seal' | 'timeout' };
   review?: { reviewedAt: number; reviewedHeadCommit?: string; runId: RunId;
-             decision: 'proposed' | 'none' }; // 专家组是否已评审过这个版本
+             decision: 'proposed' | 'none' }; // whether the expert panel has reviewed this version
   followUps?: Array<{ at: number; user: string; assistant: string; headCommit?: string }>;
-  resourcesHeld?: Record<string, number>;     // running 时占用
+  resourcesHeld?: Record<string, number>;     // held while running
   timestamps: { createdAt: number; startedAt?: number; completedAt?: number;
                 sealedAt?: number; lastActivityAt?: number };
 }
 
-interface NodeReport {                        // worker 的 structured_output
+interface NodeReport {                        // the worker's structured_output
   summary: string;
   changes: string[];
   metrics: Array<{ name: string; value: string; unit?: string }>;
@@ -279,13 +279,13 @@ interface NodeReport {                        // worker 的 structured_output
 
 interface AgentRunRecord {
   id: RunId; projectId: ProjectId; cycleId: CycleId;
-  role: 'advisor' | 'scheduler' | 'gc';   // gc = 超时后的善后 Agent
+  role: 'advisor' | 'scheduler' | 'gc';   // gc = the cleanup agent after a timeout
   sessionId: string;
   model: ModelRef;
   status: 'running' | 'completed' | 'failed';
-  inputDigest: string;                        // 快照哈希，用于去重与审计
-  inputSnapshot?: unknown;                    // MVP 只存摘要；完整快照落 events
-  output?: unknown;                           // 校验前的结构化输出
+  inputDigest: string;                        // snapshot hash, for dedup and audit
+  inputSnapshot?: unknown;                    // MVP stores only a digest; the full snapshot goes into events
+  output?: unknown;                           // structured output before validation
   createdNodeIds?: NodeId[];
   startedNodeIds?: NodeId[];
   rejected?: Array<{ item: unknown; reason: string }>;
@@ -317,418 +317,418 @@ interface LabEvent {
 }
 ```
 
-### 5.3 派生视图（内存，不入库）
+### 5.3 Derived views (in memory, not persisted)
 
-- `childrenOf(nodeId)`：由 `parentId` 建索引 → 判断 `sealed`（**已批准**子节点数 > 0，以 `timestamps.sealedAt` 记录首次封存）。
-- `pendingProposals`：`status=proposed` 的节点（待人工确认，不占资源、不封存父节点、没有 worktree）。
-- `activeLeaves`：`status=completed && children.length===0`（children 只算 planned 及之后的状态）。
-- `actionableLeaves`：activeLeaves 中 `review?.reviewedHeadCommit !== headCommit` 的节点；
-  若该叶子已有 `pendingProposals`，则在提案被批准/否决前不再重复评审（避免刷提案）。
-- `heldResources`：所有 `status=running` 节点的 `resourcesHeld` 加总。
-- `freeResources`：`resourcePools - heldResources`。
-- `schedulable`：`status=planned` 的节点（**proposed 不参与调度**）。
+- `childrenOf(nodeId)`: indexed by `parentId` → decides `sealed` (number of **approved** children > 0; the first sealing is recorded in `timestamps.sealedAt`).
+- `pendingProposals`: nodes with `status=proposed` (awaiting human confirmation, take no resources, don't seal the parent, have no worktree).
+- `activeLeaves`: `status=completed && children.length===0` (children counts only planned and later states).
+- `actionableLeaves`: nodes in activeLeaves with `review?.reviewedHeadCommit !== headCommit`;
+  if the leaf already has `pendingProposals`, it is not reviewed again until the proposals are approved/rejected (avoids flooding proposals).
+- `heldResources`: sum of `resourcesHeld` over all `status=running` nodes.
+- `freeResources`: `resourcePools - heldResources`.
+- `schedulable`: nodes with `status=planned` (**proposed don't take part in scheduling**).
 
 ---
 
-## 6. 节点生命周期
+## 6. Node lifecycle
 
 ```mermaid
 stateDiagram-v2
-    [*] --> planned: 项目根节点 / 用户手动创建\n(acceptMode='auto' 的 advisor 提案也直接进 planned)
-    [*] --> proposed: 专家组提案且 acceptMode='confirm'
-    proposed --> planned: 用户批准\n→ commit+tag 封存父节点 → 进入调度
-    proposed --> [*]: 用户拒绝并删除提案\n(父节点不受影响)
-    proposed --> proposed: 编辑提示词/资源/完成标准
-    planned --> running: 调度器允许 & 资源校验通过\n(建 worktree + 创建 node anchor + spawn worker)
-    planned --> cancelled: 用户取消
-    running --> completed: activation.result 成功\n→ 自动 commit → 释放资源
-    running --> failed: stopReason != completed / 执行异常 / 超时\n→ 尽力 commit → 释放资源
-    running --> cancelled: 用户中断 / 取消\n→ interrupt → 尽力 commit
-    failed --> planned: 启动阶段失败（还没建出会话）→ 重试
-    failed --> running: 已有会话 → 重试/继续对话（仅未封存叶子）
-    completed --> running: 用户双击继续对话（仅未封存叶子）
-    completed --> completed: 产生子节点 → 封存（sealed，只读 + tag）
-    completed --> cancelled: 用户丢弃（无子节点时）
-    failed --> cancelled: 用户丢弃
+    [*] --> planned: project root node / created manually by the user\n(advisor proposals with acceptMode='auto' also go straight to planned)
+    [*] --> proposed: expert panel proposal with acceptMode='confirm'
+    proposed --> planned: user approves\n→ commit+tag seals the parent → enters scheduling
+    proposed --> [*]: user rejects and deletes the proposal\n(parent unaffected)
+    proposed --> proposed: edit prompt/resources/completion criteria
+    planned --> running: scheduler allows & resource check passes\n(create worktree + create node anchor + spawn worker)
+    planned --> cancelled: user cancels
+    running --> completed: activation.result succeeds\n→ auto commit → release resources
+    running --> failed: stopReason != completed / execution error / timeout\n→ best-effort commit → release resources
+    running --> cancelled: user interrupts / cancels\n→ interrupt → best-effort commit
+    failed --> planned: failed at start (no session created yet) → retry
+    failed --> running: has a session → retry/continue conversation (unsealed leaves only)
+    completed --> running: user double-clicks to continue the conversation (unsealed leaves only)
+    completed --> completed: gets a child → sealed (read-only + tag)
+    completed --> cancelled: user discards (when it has no children)
+    failed --> cancelled: user discards
     cancelled --> [*]
 ```
 
-| 迁移 | 触发 | 守卫 | 副作用（按顺序） |
+| Transition | Trigger | Guard | Side effects (in order) |
 |---|---|---|---|
-| `→ proposed` | advisor 提案且 `acceptMode='confirm'` | 父节点 `completed`；节点数 ≤ maxNodes；`(parent,promptHash)` 未重复（含 proposed）；`timeboxMs` ∈ [1min, maxNodeTimeoutMs] | 写 proposed 节点（含 `proposal.runId/rationale` 与 `timeboxMs`，默认项目 `nodeTimeoutMs`）；预分配 `anchorSessionId`/worker `sessionId`；**不 commit、不 tag、不封存父节点**；写 `review`；事件 |
-| `proposed → planned`（批准） | 用户点「批准」 | 父节点仍 `completed`（若正在运行则拒绝并提示稍后重试）；资源键合法 | ① commit 父节点残留改动取当前 `headCommit`（若与提案时不同，更新子节点 baseCommit 并在 UI 标注「基线已更新」）；② 写节点为 planned；③ 父节点首次有已批准子节点 → 封存（tag + sealedAt + 释放 anchor）；④ 事件 |
-| `proposed → 删除`（拒绝） | 用户点「拒绝」 | — | 删除提案记录（无 worktree/session，无副作用）；父节点保持未封存、可继续对话；事件 `node/rejected` |
-| `→ planned`（自动模式） | 项目初始化 / `acceptMode='auto'` 的 advisor 提案 / 用户手动加后继 | 父节点 `completed`；baseCommit=父 headCommit；节点数 ≤ maxNodes；`(parent,promptHash)` 未重复；`timeboxMs` ∈ [1min, maxNodeTimeoutMs] | ① commit 父节点残留改动取 headCommit；② 预分配 `anchorSessionId` 与 worker `sessionId`（崩溃恢复用）；③ 写子节点（含 `timeboxMs`，默认 10min）；④ 若父节点首次有子节点 → 封存父节点（打 tag + `sealedAt` + 释放 anchor）；事件 |
-| `planned → running` | 调度器决策 / 用户「立即启动」 | 资源充足；并发未满；worktree 可创建；controller 存活 | 预留资源；建 worktree；**创建 node anchor Agent**（root，`meta.cwd=worktreePath`，会话隐藏）；预分配 worker `childId` 并 spawn（parent=anchor，`cwd=worktreePath`）；记录 `sessionId`/`anchorSessionId`；校验 `child.session.header.cwd === worktreePath`；事件；启动超时计时器 |
-| `running → completed` | `activation.result.stopReason==='completed'` 且 structured 合法（或文本兜底） | 分支/HEAD 校验通过 | commit（有脏改动才提交）；记录 headCommit/report/reportText；释放资源；dispose activation；事件；通知自动循环 |
-| `running → failed` | stopReason 非 completed / 异常 / **超时（L2 watchdog 触发确定性终止，见 §9.1）** | — | 超时：cancel/ dispose Agent 树 → kill jobs → 回收 worktree 进程 → GPU 验证 → commit 尽力而为 → 释放资源 → 记录 `termination` + `error.stage='timeout'` → 可选异步 GC agent；普通异常：interrupt（若非自然结束）、尽力 commit、记录 error、释放资源、dispose activation；事件 |
-| `completed → running`（继续对话） | 用户在抽屉发消息 | 无**已批准**子节点（未封存）；资源可再次预留 | 预留资源；确保 anchor live（必要时 resume）；`subagents.sendMessage(anchor.agent, node.sessionId, ...)`（**消息不要求 structured_output**）；等待该 session 的 `turn/end`（只认 `reason.kind==='completed'`）；事件 |
-| `completed/failed → completed`（对话结束） | 继续对话的 turn 成功结束 | — | commit；更新 headCommit/reportText/followUps；释放资源；清空 review（新版本可再评审）；事件 |
-| `completed → sealed` | 第一个**已批准**子节点创建成功 | 父节点非 running | 封存动作：`git tag dshex/...` + `sealedAt` + dispose 残留 activation/anchor；崩溃时 reconcile 补做 |
-| `failed → planned`（启动失败重试） | 用户点「重试」且节点没有 `sessionId` | 未封存；worktree 可复用/重建 | 清理失败的 worktree/anchor 残留；回到 planned；事件 |
-| `planned/running/failed → cancelled` | 用户取消 | — | 中断/释放；尽力 commit；dispose anchor；事件 |
+| `→ proposed` | advisor proposal with `acceptMode='confirm'` | parent `completed`; node count ≤ maxNodes; `(parent,promptHash)` not duplicated (incl. proposed); `timeboxMs` ∈ [1min, maxNodeTimeoutMs] | Write the proposed node (with `proposal.runId/rationale` and `timeboxMs`, default the project's `nodeTimeoutMs`); pre-allocate `anchorSessionId`/worker `sessionId`; **no commit, no tag, no parent sealing**; write `review`; event |
+| `proposed → planned` (approve) | User clicks "Approve" | parent still `completed` (if running, reject with a retry-later hint); resource keys valid | ① commit the parent's leftover changes and take the current `headCommit` (if it differs from proposal time, update the child's baseCommit and mark "baseline updated" in the UI); ② write the node as planned; ③ parent's first approved child → seal (tag + sealedAt + release anchor); ④ event |
+| `proposed → deleted` (reject) | User clicks "Reject" | — | Delete the proposal record (no worktree/session, no side effects); parent stays unsealed and conversable; event `node/rejected` |
+| `→ planned` (auto mode) | Project init / advisor proposal with `acceptMode='auto'` / user manually adds a successor | parent `completed`; baseCommit=parent headCommit; node count ≤ maxNodes; `(parent,promptHash)` not duplicated; `timeboxMs` ∈ [1min, maxNodeTimeoutMs] | ① commit the parent's leftover changes and take headCommit; ② pre-allocate `anchorSessionId` and worker `sessionId` (for crash recovery); ③ write the child (with `timeboxMs`, default 10min); ④ if the parent has its first child → seal the parent (tag + `sealedAt` + release anchor); event |
+| `planned → running` | Scheduler decision / user "Start now" | Enough resources; concurrency not full; worktree creatable; controller alive | Reserve resources; create worktree; **create the node anchor agent** (root, `meta.cwd=worktreePath`, session hidden); pre-allocate the worker `childId` and spawn (parent=anchor, `cwd=worktreePath`); record `sessionId`/`anchorSessionId`; check `child.session.header.cwd === worktreePath`; event; start the timeout timer |
+| `running → completed` | `activation.result.stopReason==='completed'` and structured valid (or text fallback) | Branch/HEAD checks pass | commit (only if dirty); record headCommit/report/reportText; release resources; dispose activation; event; notify the auto loop |
+| `running → failed` | stopReason not completed / exception / **timeout (L2 watchdog triggers deterministic termination, see §9.1)** | — | Timeout: cancel/dispose the agent tree → kill jobs → reap worktree processes → GPU verification → best-effort commit → release resources → record `termination` + `error.stage='timeout'` → optional async GC agent; ordinary exception: interrupt (if not a natural end), best-effort commit, record error, release resources, dispose activation; event |
+| `completed → running` (continue conversation) | User sends a message in the drawer | No **approved** children (unsealed); resources can be reserved again | Reserve resources; make sure the anchor is live (resume if needed); `subagents.sendMessage(anchor.agent, node.sessionId, ...)` (**the message does not require structured_output**); wait for the session's `turn/end` (only `reason.kind==='completed'` counts); event |
+| `completed/failed → completed` (conversation ends) | The continued-conversation turn ends successfully | — | commit; update headCommit/reportText/followUps; release resources; clear review (the new version can be reviewed again); event |
+| `completed → sealed` | The first **approved** child is created successfully | Parent not running | Sealing: `git tag dshex/...` + `sealedAt` + dispose leftover activation/anchor; reconcile redoes it after a crash |
+| `failed → planned` (retry after start failure) | User clicks "Retry" and the node has no `sessionId` | Unsealed; worktree reusable/rebuildable | Clean up leftovers of the failed worktree/anchor; back to planned; event |
+| `planned/running/failed → cancelled` | User cancels | — | Interrupt/release; best-effort commit; dispose anchor; event |
 
-**封存顺序（唯一版本）**：commit 父节点残留改动 → 创建子节点记录 → 子节点持久化成功后，才执行封存（tag + `sealedAt` + 释放 anchor）。
-崩溃在「子节点已写、封存未做」之间时，reconcile 由「有子节点」推导出 sealed 并补 tag；tag 创建是幂等的。
-**封存是派生 + 落地双保险**：`sealed` 由 children 派生，`sealedAt/tag` 是落地动作，崩溃后 reconcile 会补做 tag。
+**Sealing order (the only version)**: commit the parent's leftover changes → create the child record → only after the child is persisted, seal (tag + `sealedAt` + release anchor).
+If a crash happens between "child written" and "sealing done", reconcile derives sealed from "has children" and adds the tag; tag creation is idempotent.
+**Sealing is derived + materialized as a double safeguard**: `sealed` is derived from children, and `sealedAt/tag` are the materializing actions; after a crash reconcile adds the tag.
 
-**人工确认档（`acceptMode='confirm'`）的不阻塞语义**：
-- proposed 节点没有 worktree/session，不占资源，也不出现在调度器的候选集里；
-- 其他已批准/运行中的节点完全不受待确认队列影响（I12）；
-- 用户批准时才执行「commit 父 → 封存父 → 转 planned」，下一次 cycle 即可被调度；
-- 用户拒绝 = 删除提案，父节点保持未封存、可继续对话；
-- 提案期间父节点仍可继续对话：批准时重算 `baseCommit`（取父节点当前 headCommit）。若这期间父节点被另一次批准封存，则使用封存 commit；若父节点正在运行，批准被拒绝并提示稍后重试。
-- 自动挡在「只剩 proposed、没有 running/planned」时进入 `waitingConfirmation` 状态，而不是空转或误判 noProgress；批准/拒绝后自动继续。
+**Non-blocking semantics of the human-confirmation tier (`acceptMode='confirm'`)**:
+- proposed nodes have no worktree/session, take no resources, and don't appear in the scheduler's candidate set;
+- other approved/running nodes are completely unaffected by the pending queue (I12);
+- only on user approval is "commit parent → seal parent → move to planned" executed, and the node can be scheduled in the next cycle;
+- user rejection = delete the proposal; the parent stays unsealed and conversable;
+- the parent can still continue its conversation during the proposal: approval recomputes `baseCommit` (the parent's current headCommit). If the parent was sealed by another approval meanwhile, use the sealing commit; if the parent is running, approval is rejected with a retry-later hint.
+- When "only proposed remain, no running/planned", auto mode enters the `waitingConfirmation` state rather than spinning or misjudging noProgress; it continues automatically after approve/reject.
 
 ---
 
-## 7. Git 版本绑定策略
+## 7. Git version binding strategy
 
-### 7.1 仓库绑定与校验（项目创建时，失败则不能创建项目）
+### 7.1 Repo binding and validation (at project creation; the project can't be created on failure)
 
 ```bash
-git -C <repoPath> rev-parse --show-toplevel          # 必须成功，取真实仓库根（用户可能选子目录）
-git -C <repoRoot> rev-parse --is-bare-repository     # 必须 false
-git -C <repoRoot> rev-parse --git-common-dir         # 记录 gitDir
-git -C <repoRoot> rev-parse <baseBranch>             # 必须解析出 commit
-git -C <repoRoot> status --porcelain                 # 仅提示「主工作区有未提交改动」，不阻塞
+git -C <repoPath> rev-parse --show-toplevel          # must succeed; gives the real repo root (the user may pick a subdirectory)
+git -C <repoRoot> rev-parse --is-bare-repository     # must be false
+git -C <repoRoot> rev-parse --git-common-dir         # record gitDir
+git -C <repoRoot> rev-parse <baseBranch>             # must resolve to a commit
+git -C <repoRoot> status --porcelain                 # only warns "the main worktree has uncommitted changes", doesn't block
 ```
 
-校验通过后固定 `baseCommit`，项目内所有节点都从这个 DAG 的基版本向前演化，不受主工作区后续改动影响。
+After validation, `baseCommit` is fixed, and every node in the project evolves forward from this DAG base version, unaffected by later changes in the main worktree.
 
-### 7.2 节点 worktree / 分支 / 标签
+### 7.2 Node worktrees / branches / tags
 
-| 项 | 取值 | 说明 |
+| Item | Value | Notes |
 |---|---|---|
-| worktree 根 | `<DSH_HOME>/metainfer-research-lab/worktrees/<projectId>/` | 放在仓库外，不污染用户工作区；可在项目配置覆盖 |
-| worktree 路径 | `<root>/<nodeId>` | 例：`~/.dsh/metainfer-research-lab/worktrees/prj-8f3a2c1d/n-0007` |
-| 分支 | `dshex/<projectId>/<nodeId>` | 从 `baseCommit` 拉出，`git worktree add -b` |
-| tag | `dshex/<projectId>/<nodeId>` | 封存时打在 `headCommit`，指向「这个实验的最终版本」 |
+| worktree root | `<DSH_HOME>/metainfer-research-lab/worktrees/<projectId>/` | Outside the repo, so it doesn't pollute the user's working tree; can be overridden in project config |
+| worktree path | `<root>/<nodeId>` | e.g. `~/.dsh/metainfer-research-lab/worktrees/prj-8f3a2c1d/n-0007` |
+| branch | `dshex/<projectId>/<nodeId>` | Branched from `baseCommit`, `git worktree add -b` |
+| tag | `dshex/<projectId>/<nodeId>` | Put on `headCommit` at sealing, pointing at "the final version of this experiment" |
 
-### 7.3 命令清单（全部经 `GitEngine`，由 `ctx.subprocess.spawn` 执行）
+### 7.3 Command list (all via `GitEngine`, executed with `ctx.subprocess.spawn`)
 
-| 时机 | 命令 | 失败处理 |
+| When | Command | On failure |
 |---|---|---|
-| 创建 worktree | `git -C <repoRoot> worktree add -b <branch> <wtPath> <baseCommit>` | 节点 failed（stage=start）；若 worktree/branch 已存在则先校验再复用（崩溃恢复） |
-| 每次完成/继续对话后 | `git -C <wtPath> add -A`；脏则 `git -C <wtPath> commit -m "dshex(<nodeId>): <title>"` | commit 失败 → 节点 failed（stage=commit），保留 worktree 供重试 |
-| 读 HEAD | `git -C <wtPath> rev-parse HEAD` | 失败 → 节点 failed |
-| 校验 | `git -C <wtPath> rev-parse --abbrev-ref HEAD` 必须等于节点分支 | 不一致 → 节点 failed（worker 违反约束，见 §9） |
-| 封存 | `git -C <repoRoot> tag -f <tag> <headCommit>` | 失败 → 记录 `git/error`，下次 reconcile 重试 |
-| 摘要 | `git -C <wtPath> show --stat --oneline HEAD`、`git -C <wtPath> rev-list --count <base>..HEAD` | 失败降级为空摘要 |
-| 清理（用户主动） | `git -C <repoRoot> worktree remove --force <wtPath>`；`git -C <repoRoot> branch -D <branch>` | 保留 tag 与 commit 历史 |
+| Create worktree | `git -C <repoRoot> worktree add -b <branch> <wtPath> <baseCommit>` | Node failed (stage=start); if the worktree/branch already exists, validate then reuse (crash recovery) |
+| After each completion/continued conversation | `git -C <wtPath> add -A`; if dirty `git -C <wtPath> commit -m "dshex(<nodeId>): <title>"` | commit failure → node failed (stage=commit), worktree kept for retry |
+| Read HEAD | `git -C <wtPath> rev-parse HEAD` | Failure → node failed |
+| Check | `git -C <wtPath> rev-parse --abbrev-ref HEAD` must equal the node branch | Mismatch → node failed (worker broke the rules, see §9) |
+| Seal | `git -C <repoRoot> tag -f <tag> <headCommit>` | Failure → record `git/error`, retried at next reconcile |
+| Summary | `git -C <wtPath> show --stat --oneline HEAD`, `git -C <wtPath> rev-list --count <base>..HEAD` | Failure degrades to an empty summary |
+| Cleanup (user-initiated) | `git -C <repoRoot> worktree remove --force <wtPath>`; `git -C <repoRoot> branch -D <branch>` | Tags and commit history kept |
 
-**为什么不用 DSH 自带的 `ctx.worktrees.create`**：它要求传入一个 `Agent`，并在创建后调用
-`ctx.workingDirectory.set(agent, path)` **移动调用者会话的 cwd**（设计意图是「在当前会话里切到新 worktree」），
-且只有 create、没有 commit/remove/list。对「一次 fan-out 建多个 worktree」的 DAG 来说语义相反。
-证据：`@deepseek-ai/dsh-experimental-worktree` 的 `README.md` 与 `lib/index.js:357`。
-因此 worktree 生命周期由插件的 `GitEngine` 用 `ctx.subprocess.spawn` 自行管理（插件运行在 Host 进程、不受会话 sandbox 限制）。
+**Why not use DSH's built-in `ctx.worktrees.create`**: it requires an `Agent` and, after creating, calls
+`ctx.workingDirectory.set(agent, path)` to **move the caller session's cwd** (the design intent is "switch to the new worktree within the current session"),
+and it only has create, no commit/remove/list. For a DAG that "creates multiple worktrees in one fan-out" the semantics are the opposite.
+Evidence: `README.md` and `lib/index.js:357` of `@deepseek-ai/dsh-experimental-worktree`.
+So the worktree lifecycle is managed by the plugin's `GitEngine` itself with `ctx.subprocess.spawn` (the plugin runs in the Host process and is not bound by the session sandbox).
 
-**为什么每个节点需要一个 anchor Agent**：DSH 的 sandbox 边界取**会话 header 的 cwd**（`sandboxPolicy.resolve` 用 `session.header.cwd`），
-而 `startActivation` 创建子会话时 header.cwd 继承自 parent header（`childSessionMeta`：`cwd: parentHeader.cwd`），
-`request.cwd` 只改 workingDirectory 投影、不改 header。若 worker 直接挂在 project controller（cwd=repoRoot）下，
-它的可写边界就是 repoRoot 而不是 worktree。因此 NodeRunner 先创建一个 **cwd=worktree 的 root anchor Agent**，
-把 worker 挂在它下面：child header.cwd = anchor header.cwd = worktree，sandbox 边界才等于该节点的 worktree。
-anchor 不调用 LLM，只占一个空会话；它与 worker 子会话都带 `origin:'subagent'`，DSH 侧栏不显示，界面只通过 MetaInfer Research Lab 面板访问。
+**Why each node needs an anchor agent**: DSH's sandbox boundary comes from the **session header's cwd** (`sandboxPolicy.resolve` uses `session.header.cwd`),
+and when `startActivation` creates a child session, header.cwd is inherited from the parent header (`childSessionMeta`: `cwd: parentHeader.cwd`);
+`request.cwd` only changes the workingDirectory projection, not the header. If the worker hung directly under the project controller (cwd=repoRoot),
+its writable boundary would be repoRoot rather than the worktree. So NodeRunner first creates a **root anchor agent with cwd=worktree**
+and hangs the worker under it: child header.cwd = anchor header.cwd = worktree, and only then does the sandbox boundary equal the node's worktree.
+The anchor doesn't call the LLM and only holds an empty session; both it and the worker child session carry `origin:'subagent'`, are not shown in DSH's sidebar, and are accessed only through the MetaInfer Research Lab panel.
 
-**commit 身份兜底**：若用户仓库未配置 `user.name/user.email`，用
-`git -c user.name=<config.git.authorName> -c user.email=<config.git.authorEmail> commit ...`，避免流程卡死。
+**Commit identity fallback**: if the user's repo has no `user.name/user.email` configured, use
+`git -c user.name=<config.git.authorName> -c user.email=<config.git.authorEmail> commit ...` so the flow doesn't get stuck.
 
-### 7.4 历史路径如何「清晰可看」
+### 7.4 How the history path stays "clearly visible"
 
-1. **DAG**：父子关系 = 实验的演化路径（分支点/合并点视觉上就是分叉）。
-2. **Git**：每个节点一条 `dshex/...` 分支，封存点一个 tag；`git log --all --graph --decorate` 直接看到实验树。
-3. **运行记录**：每个节点的报告、commit、专家组的评审输入/输出、调度决策、每次循环摘要。
-4. **事件流**：`LabEvent` 追加日志，UI 的「活动日志」按时间回放。
+1. **DAG**: parent-child relations = the experiment's evolution path (branch/merge points are visually forks).
+2. **Git**: one `dshex/...` branch per node and one tag per sealing point; `git log --all --graph --decorate` shows the experiment tree directly.
+3. **Run records**: each node's report, commit, the expert panel's review inputs/outputs, scheduling decisions, and each cycle's summary.
+4. **Event stream**: the `LabEvent` append-only log, replayed chronologically by the UI's "Activity log".
 
-四者可互相定位：tag → nodeId → DAG 节点 → session 对话 → run 记录。
-
----
-
-## 8. 存储、并发与崩溃恢复
-
-- **持久化**：`ctx.storageDomain.open({ name:'metainfer_research_lab', version:1, layout:'per-record',
-  tables:{ projects:{valueSchema:…}, nodes:{valueSchema:…}, runs:…, cycles:…, events:… } })`，
-  在插件 `apply` 时打开一次（domain 按 name 进程级唯一，不可重复 open），dispose 时 `close()`。
-  value schema 用 `zod` 编写（bundle 声明 `zod` 依赖；**不** import `@deepseek-ai/dsh-storage-domain` 的 `defineDomain` 助手——
-  local bundle 是链接安装，import DSH 包在 Node 侧不可解析）。
-- **内存**：`Map<ProjectId, ProjectRuntime>`，含 project、nodes、runs、cycles、`controllerHandle`、每节点 `anchorHandle`、
-  进行中的 activation handle、auto 状态、互斥锁。项目列表页只加载 projects；打开项目时懒加载其余表。
-- **并发**：每个项目一把**异步互斥锁**（串行化所有写操作）。`startNode` 在锁内完成「校验 → 预留资源 → 落 running」，
-  再在锁外 spawn（避免长事务阻塞）。完成回调重新拿锁更新状态。
-- **循环互斥**：同一项目同时最多一个 cycle；手动 Step 撞上进行中的循环时返回 `{busy:true}`，UI 提示稍后。
-- **崩溃恢复**（插件加载时）：
-  1. 自动挡一律进入 **paused** 状态（即使 `project.mode==='auto'`），UI 显示「点击继续」。
-  2. `status=running` 的节点：Host 进程已重启，子会话不可能还活着 → 读 child session 的**最后一个 `turn/end` 的 `reason`**：
-     仅 `reason.kind==='completed'` 才尝试 commit 并标 `completed`；`interrupted/aborted/error/max-tokens` 或没有 turn/end
-     → 标 `failed`（`error.stage='run'`, message「宿主重启，运行中断」），释放资源。
-  3. 有子节点但 `sealedAt` 缺失的父节点：补 commit + tag + 标封存。
-  4. `status=running` 的 AgentRunRecord（advisor/scheduler 运行中遇到卸载）：标 `failed`，原因「宿主重启」。
-  5. 所有 failed/cancelled 节点保留 worktree，供人工检查或重试。
-  6. controller / anchor 的会话 id 已持久化（`ProjectRecord.controllerSessionId`、`NodeRecord.anchorSessionId`），
-     需要时用 `agents.resume({ resumeSessionId })` 冷恢复；worker 子会话同理（`node.sessionId`）。
-- **插件卸载/重载**：`ctx.effect` 清理时依次 `abort` 项目 lifetime（中止进行中的 activation/LLM 调用）、
-  `dispose()` 所有控制中的 activation 与 controller/anchor handle、清空所有 timer；不主动改写节点状态（留给下次加载的 reconcile）。
-  HMR 重载不会 kill 子代理进程（同进程内），所以必须靠 abort + dispose 保证不留下孤儿会话。
+The four can locate each other: tag → nodeId → DAG node → session conversation → run record.
 
 ---
 
-## 9. 安全、权限与资源
+## 8. Storage, concurrency and crash recovery
 
-| 议题 | 设计 |
+- **Persistence**: `ctx.storageDomain.open({ name:'metainfer_research_lab', version:1, layout:'per-record',
+  tables:{ projects:{valueSchema:…}, nodes:{valueSchema:…}, runs:…, cycles:…, events:… } })`,
+  opened once in the plugin's `apply` (domains are process-unique by name and can't be opened twice), and `close()`d on dispose.
+  Value schemas are written with `zod` (the bundle declares the `zod` dependency; **do not** import the `defineDomain` helper of `@deepseek-ai/dsh-storage-domain`:
+  the local bundle is a link install, and importing DSH packages can't be resolved on the Node side).
+- **Memory**: `Map<ProjectId, ProjectRuntime>`, holding project, nodes, runs, cycles, `controllerHandle`, a per-node `anchorHandle`,
+  in-flight activation handles, auto state, and the mutex. The project list page only loads projects; the other tables load lazily when a project opens.
+- **Concurrency**: one **async mutex** per project (serializing all writes). `startNode` does "validate → reserve resources → persist running" inside the lock,
+  then spawns outside the lock (avoiding long transactions). The completion callback re-takes the lock to update state.
+- **Cycle mutual exclusion**: at most one cycle per project at a time; a manual Step colliding with an in-progress cycle returns `{busy:true}`, and the UI says try later.
+- **Crash recovery** (at plugin load):
+  1. Auto mode always enters the **paused** state (even if `project.mode==='auto'`), and the UI shows "click to continue".
+  2. Nodes with `status=running`: the Host process restarted, so the child session can't still be alive → read the **`reason` of the child session's last `turn/end`**:
+     only with `reason.kind==='completed'` try to commit and mark `completed`; `interrupted/aborted/error/max-tokens` or no turn/end
+     → mark `failed` (`error.stage='run'`, message "Host restarted, run interrupted"), release resources.
+  3. Parents with children but missing `sealedAt`: add commit + tag + mark sealed.
+  4. AgentRunRecords with `status=running` (an advisor/scheduler running at unload): mark `failed`, reason "Host restarted".
+  5. All failed/cancelled nodes keep their worktrees for manual inspection or retry.
+  6. controller / anchor session ids are persisted (`ProjectRecord.controllerSessionId`, `NodeRecord.anchorSessionId`),
+     and are cold-resumed with `agents.resume({ resumeSessionId })` when needed; worker child sessions likewise (`node.sessionId`).
+- **Plugin unload/reload**: on `ctx.effect` cleanup, in order `abort` the project lifetime (aborting in-flight activations/LLM calls),
+  `dispose()` all controlled activations and controller/anchor handles, clear all timers; node state is not rewritten proactively (left to reconcile at the next load).
+  HMR reload doesn't kill subagent processes (same process), so abort + dispose must guarantee no orphan sessions are left.
+
+---
+
+## 9. Security, permissions and resources
+
+| Topic | Design |
 |---|---|
-| **审批** | 子代理由 DSH 自动固定 `approvalPolicy='never'`（`dsh-subagent/lib/index.js:403-431`），不会弹审批、不能自行提权；需要审批的操作直接失败，worker 必须写进报告。因此每个 worker 提示词都要求「权限不足时记录 blockers 并结束，不要反复重试」 |
-| **文件边界** | worker 的 sandbox 边界 = 其会话 header.cwd；为让边界等于节点 worktree，NodeRunner 用 **per-node anchor Agent**（`meta.cwd=worktreePath`）作为 worker 的 parent（细节见 §7.3 与 §10 映射）。启动后断言 `child.session.header.cwd === worktreePath`。项目创建时检查部署默认模式：`ctx.sandboxPolicy.defaultMode !== 'read-only'`，否则拒绝启动节点并提示配置 |
-| **委派边界** | worker 的 preset 不含任何 delegation 工具行（`subagent`/`subagent_fork`/`workflow`/team），且 activation 是直接 service 调用（不经过 delegation 工具）；worker 拿不到 team/workflow 工具，也无法从会话内提权（子代理审批固定 `never`） |
-| **Git 写权限** | 只有插件进程执行 git（提交/打 tag/建 worktree）；worker 被明确禁止执行 git 写命令；完成时 Host 校验分支名，违规即判 failed |
-| **封存入口** | 所有节点相关会话（controller/anchor/worker）都带 `origin:'subagent'`，DSH 侧栏不显示，用户只能通过 MetaInfer Research Lab 面板访问；面板与 Host API 都会拒绝封存节点的输入。残余风险：DSH 若提供其他直接打开子会话的入口，仍可能绕过面板（M4 用 `session/event` 监听告警兜底） |
-| **资源** | MVP 的 `needs` 是**调度依据**，不是硬隔离：GPU 额度靠调度器 + Host 账本保证「不超发」；真正的显存隔离、容器化留 v2。项目配置里明确提示用户「若节点会争抢同一块 GPU，请把 pool 设为 1」 |
-| **凭据** | 不存储仓库凭据；git 使用用户本机配置；网络访问由 DSH 的 web/bash 权限决定 |
-| **同源校验** | 数据路由走 `ctx.connection.fetch.register`，本身位于 Connection 鉴权栅栏后（仅 owner Peer 可达；非受信 principal 一律 403）。若改用 `ctx.webServer.register` 裸路由，则必须自行调 `ctx.connection.requestRejection(req)` |
+| **Approval** | DSH automatically fixes subagents at `approvalPolicy='never'` (`dsh-subagent/lib/index.js:403-431`), so they never pop approvals and can't self-escalate; operations that need approval simply fail, and the worker must write them into the report. So every worker prompt requires "when permissions are insufficient, record blockers and finish; don't keep retrying" |
+| **File boundary** | The worker's sandbox boundary = its session header.cwd; to make the boundary equal the node worktree, NodeRunner uses a **per-node anchor agent** (`meta.cwd=worktreePath`) as the worker's parent (details in §7.3 and the §10 mapping). After start it asserts `child.session.header.cwd === worktreePath`. At project creation, check the deployment's default mode: `ctx.sandboxPolicy.defaultMode !== 'read-only'`, otherwise refuse to start nodes and point to the config |
+| **Delegation boundary** | The worker preset has no delegation tool rows (`subagent`/`subagent_fork`/`workflow`/team), and the activation is a direct service call (not via a delegation tool); the worker gets no team/workflow tools and can't escalate from inside the session (subagent approval fixed at `never`) |
+| **Git write permission** | Only the plugin process runs git (commit/tag/create worktree); workers are explicitly forbidden from running git write commands; the Host checks the branch name on completion and judges violations failed |
+| **Sealing entry** | All node-related sessions (controller/anchor/worker) carry `origin:'subagent'`, are not shown in DSH's sidebar, and users can only access them through the MetaInfer Research Lab panel; both the panel and the Host API reject input to sealed nodes. Residual risk: if DSH provides another entry that opens child sessions directly, the panel could still be bypassed (M4 adds a `session/event` listener alert as a fallback) |
+| **Resources** | MVP's `needs` is a **scheduling basis**, not hard isolation: GPU quota relies on the scheduler + Host ledger to guarantee "no over-allocation"; real GPU memory isolation and containerization are left to v2. Project config tells the user explicitly "if nodes would contend for the same GPU, set the pool to 1" |
+| **Credentials** | No repo credentials are stored; git uses the user's local config; network access is governed by DSH's web/bash permissions |
+| **Same-origin check** | Data routes go through `ctx.connection.fetch.register`, which itself sits behind the Connection auth fence (reachable only by the owner Peer; untrusted principals always get 403). If switching to bare `ctx.webServer.register` routes, you must call `ctx.connection.requestRejection(req)` yourself |
 
 ---
 
-## 9.1 确定性超时、进程回收与善后 Agent（GC）
+## 9.1 Deterministic timeouts, process reaping and the cleanup agent (GC)
 
-> 要求：**超时杀死必须确定性，不能由 Agent 决定**；Agent 卡死后一定要能被清理干净。
-> 本设计把「杀死」实现为 Host 的纯代码路径（Watchdog + Reaper），LLM 只做**杀完之后**的善后（GC agent）。
+> Requirement: **timeout kills must be deterministic and must not be decided by an agent**; after an agent hangs it must always be possible to clean it up completely.
+> This design implements "killing" as a pure-code path in the Host (Watchdog + Reaper), and the LLM only does the cleanup **after the kill** (GC agent).
 
-### 为什么需要插件自己的超时层
+### Why the plugin needs its own timeout layer
 
-DSH 已有的机制都是「单次工具调用」或「协作式取消」级别，不足以兜住一个卡死的节点：
+DSH's existing mechanisms are all at the "single tool call" or "cooperative cancellation" level, not enough to contain a hung node:
 
-| 已有机制 | 局限 |
+| Existing mechanism | Limitation |
 |---|---|
-| `dsh-tool-bash` 的 `timeoutMs` | 只约束单条命令；`promoteOnTimeout=true` 时会转成后台 job 继续跑（需要 `ctx.jobs.kill` 收尾） |
-| `agent.cancel()` / `activation.dispose()` | 协作式：取消当前 turn/tool，但**worker 自己 detach 的 OS 进程**、后台任务、GPU 占用不会被自动回收 |
-| `subagent.interrupt()` / `drainChildren()` | 只管 Agent 树，不管 OS 进程与 GPU |
-| 进程重启 | 本进程内 Agent 随进程消失，但孤儿进程可能残留 |
+| `timeoutMs` of `dsh-tool-bash` | Only bounds a single command; with `promoteOnTimeout=true` it becomes a background job that keeps running (needs `ctx.jobs.kill` to finish off) |
+| `agent.cancel()` / `activation.dispose()` | Cooperative: cancels the current turn/tool, but **OS processes the worker detached**, background tasks and GPU usage aren't reaped automatically |
+| `subagent.interrupt()` / `drainChildren()` | Only manages the agent tree, not OS processes or GPU |
+| Process restart | In-process agents disappear with the process, but orphan processes may remain |
 
-因此需要一个**节点级硬超时**：确定性、可验证、不依赖模型行为。
+So a **node-level hard timeout** is needed: deterministic, verifiable, independent of model behaviour.
 
-### 三层超时
+### Three timeout layers
 
-| 层 | 执行者 | 默认值 | 作用 |
+| Layer | Executor | Default | Purpose |
 |---|---|---|---|
-| L1 工具级 | DSH bash 工具 | 单命令 timeout | 防止单条命令无限阻塞 |
-| **L2 节点级（权威）** | **Host Watchdog（纯代码）** | **10 分钟**，创建节点时可改（上限 `maxNodeTimeoutMs`，默认 4h） | 到点立即进入确定性终止序列，不询问任何 Agent |
-| L3 宿主级（运维，v2） | 外部 supervisor | — | Host 事件循环整体卡死时，由外部进程重启 Host（本设计只预留） |
+| L1 tool level | DSH bash tool | per-command timeout | Prevents a single command from blocking forever |
+| **L2 node level (authoritative)** | **Host Watchdog (pure code)** | **10 minutes**, changeable at node creation (max `maxNodeTimeoutMs`, default 4h) | Enters the deterministic termination sequence immediately on time, without asking any agent |
+| L3 host level (ops, v2) | External supervisor | — | When the Host event loop hangs entirely, an external process restarts the Host (only reserved in this design) |
 
-**确定性边界**：L2 在 Host 进程内用「注册表 + 每秒墙钟扫描」实现，而不是只依赖 `setTimeout`（定时器可能因事件循环繁忙延迟，扫描会补上）；
-如果 Host 事件循环本身完全卡死，唯一可靠的是 L3 外部 supervisor（明确列为 v2/运维限制，不假装 MVP 已解决）。
+**Determinism boundary**: L2 is implemented in the Host process with "a registry + per-second wall-clock scan", not relying only on `setTimeout` (timers can be delayed by a busy event loop, and the scan catches up);
+if the Host event loop itself hangs completely, the only reliable answer is the L3 external supervisor (listed explicitly as a v2/ops limitation, not pretended to be solved in the MVP).
 
-### Watchdog 的数据结构与扫描
+### Watchdog data structure and scanning
 
 ```ts
-// 内存态（每个运行中的节点一条；running 节点启动时登记，结束/失败时注销）
+// In-memory state (one entry per running node; registered when a running node starts, removed on finish/failure)
 interface DeadlineEntry {
   projectId: ProjectId;
   nodeId: NodeId;
-  sessionId: SessionId;        // worker 子代理
-  anchorSessionId: SessionId;  // 用于 drain/dispose
+  sessionId: SessionId;        // worker subagent
+  anchorSessionId: SessionId;  // used for drain/dispose
   deadlineAt: number;          // startedAt + node.timeboxMs
-  warnedAt?: number;           // 软提醒是否已发
+  warnedAt?: number;           // whether the soft reminder was sent
   phase: 'running' | 'terminating';
 }
 
-// 每 timeoutSweepMs（默认 1s）：
-//   1) 对 deadlineAt - now <= timeboxMs * (1 - warningRatio) 且未提醒的节点：发软提醒
-//   2) 对 deadlineAt <= now 的 running 节点：原子地 phase -> 'terminating'，启动终止序列
-//   3) 对 phase='terminating' 超过 reaperDeadline 的节点：走失败兜底（needsAttention）
+// Every timeoutSweepMs (default 1s):
+//   1) for nodes with deadlineAt - now <= timeboxMs * (1 - warningRatio) not yet reminded: send the soft reminder
+//   2) for running nodes with deadlineAt <= now: atomically phase -> 'terminating' and start the termination sequence
+//   3) for nodes in phase='terminating' beyond reaperDeadline: take the failure fallback (needsAttention)
 ```
 
-**软提醒（确定性，不是 Agent）**：在剩余 20% 时间（可配）时，Host 通过 Agent 句柄往 worker 会话 `steer`/`inject` 一条
-「时间预算还剩 X，收尾并把当前结果写进报告」的系统消息——只是提示，到点仍然硬杀。
+**Soft reminder (deterministic, not an agent)**: at 20% of the time remaining (configurable), the Host uses the agent handle to `steer`/`inject` a system message into the worker session:
+"X of the time budget left, wrap up and write the current results into the report"; it's only a hint, and the hard kill still happens on time.
 
-### 终止序列（L2 的确定性 kill，按顺序、每步有超时上限）
+### Termination sequence (L2's deterministic kill, in order, each step with a time cap)
 
 ```
-T0  deadline 到，phase='terminating'，写 node.termination.requestedAt，事件 node/terminating
-1) 取消 Agent 树（≤10s）
+T0  deadline reached, phase='terminating', write node.termination.requestedAt, event node/terminating
+1) Cancel the agent tree (≤10s)
    - childAgent.cancel({ kind: 'parent' });            // dsh-agent Agent.cancel
-   - activation.dispose()（与超时 race；dispose 会等待子树 quiescence）
-   - ctx.subagents.interrupt(sessionId, authority)；再 drainChildren/drainDescendants（bounded）
-2) 杀掉该会话的 jobs（≤10s）
-   - ctx.jobs.list(sessionId) → 对每个 live job ctx.jobs.kill(id, sessionId, 'node timeout')
-3) 杀 OS 进程（≤15s；Linux 主，macOS best-effort）
-   - 扫描 /proc/<pid>/cwd（readlink）落在 node.worktreePath 下的所有 PID
-   - 说明：该 /proc 扫描是 Linux 主路径；macOS/Windows 没有等价接口，依赖 DSH session jobs 终止进程树，
-     termination 记录 `reaperSupported`/`reaperNote`，不会谎报已扫描。
-   - 先 SIGTERM，grace 3s；仍存活 → SIGKILL；用 kill(pid,0) 轮询验证直到 ESRCH
-   - 同时把「本插件自己 spawn 的 git/工具子进程句柄」终止（不依赖 Agent）
-4) GPU 回收验证（≤10s，有 nvidia-smi 时）
+   - activation.dispose() (raced against a timeout; dispose waits for subtree quiescence)
+   - ctx.subagents.interrupt(sessionId, authority); then drainChildren/drainDescendants (bounded)
+2) Kill the session's jobs (≤10s)
+   - ctx.jobs.list(sessionId) → for each live job ctx.jobs.kill(id, sessionId, 'node timeout')
+3) Kill OS processes (≤15s; Linux primary, macOS best-effort)
+   - Scan all PIDs whose /proc/<pid>/cwd (readlink) falls under node.worktreePath
+   - Note: this /proc scan is the Linux main path; macOS/Windows have no equivalent interface and rely on DSH session jobs to terminate the process tree,
+     and the termination record notes `reaperSupported`/`reaperNote` rather than falsely claiming a scan.
+   - SIGTERM first, 3s grace; if still alive → SIGKILL; poll kill(pid,0) until ESRCH to verify
+   - Also terminate "the git/tool child process handles spawned by this plugin itself" (independent of the agent)
+4) GPU reaping verification (≤10s, when nvidia-smi is available)
    - `nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader`
-   - 若 PID ∈ 第 3 步杀掉的集合 → 已随进程退出；仍占用则再次 SIGKILL 并复查
-   - 无法把 PID 归因到本节点时，记录 leftover，不误杀其他进程
-5) 释放资源账本 + 收尾 worktree（≤20s）
-   - 释放 resourcesHeld（在 finally 中保证执行）
-   - 尽力 commit 工作目录里的部分改动（带 git 超时；失败只记录）
-   - dispose anchor handle；节点 status='failed'、error.stage='timeout'
-6) 验证（≤5s）
-   - `verifiedClean = 无存活 PID + 无该会话 job + GPU 无匹配 PID + resourcesHeld 已释放`
-   - 不通过：写 termination.leftover，项目标 needsAttention，自动挡暂停，UI 红色告警
-7) 事件 + 通知 advisor/auto（无论验证是否通过，节点都可被专家组评审）
+   - If the PID ∈ the set killed in step 3 → it exited with the process; if still occupying, SIGKILL again and re-check
+   - When a PID can't be attributed to this node, record leftover and don't kill other processes by mistake
+5) Release the resource ledger + wrap up the worktree (≤20s)
+   - Release resourcesHeld (guaranteed in finally)
+   - Best-effort commit of partial changes in the working directory (with a git timeout; failure is only recorded)
+   - dispose the anchor handle; node status='failed', error.stage='timeout'
+6) Verify (≤5s)
+   - `verifiedClean = no live PIDs + no jobs of this session + no matching GPU PIDs + resourcesHeld released`
+   - On failure: write termination.leftover, mark the project needsAttention, pause auto mode, red UI alert
+7) Events + notify advisor/auto (the node can be reviewed by the expert panel whether or not verification passed)
 ```
 
-**关键保证**：第 5 步的资源释放放在 `finally`，所以即使前面某步卡住，账本也不会泄漏；
-所有 kill 都是 Host 代码执行，任何 Agent（包括 GC）都不参与「是否杀、杀哪个」的判定。
+**Key guarantee**: step 5's resource release is in `finally`, so even if an earlier step hangs, the ledger doesn't leak;
+all kills are executed by Host code, and no agent (including GC) takes part in deciding "whether to kill, which to kill".
 
-### 善后 Agent（`lab-gc`）：只做「杀完之后」的事
+### Cleanup agent (`lab-gc`): only does what comes "after the kill"
 
-终止序列完成后，Host **异步** spawn 一个一次性 GC agent（不阻塞下面任何流程）：
+After the termination sequence completes, the Host **asynchronously** spawns a one-shot GC agent (blocking none of the flows below):
 
-- 输入：节点信息、timebox、termination 记录、reaper 的 PID/job/GPU 报告、worker 最后的对话/日志摘要；
-- 工具：只读 fs（read/glob/grep）+ **`lab_cleanup` 工具**（Host 实现的确定性清理动作：例如再次扫描 worktree 进程、
-  清理临时目录、请求释放 GPU；GC 只能「触发」，实际 kill 仍由 Host 代码执行 —— 见 I15）；
-- 输出：结构化 postmortem（`cause`、`leftovers`、`suggestedNextSteps`），写入 `node.termination.gcRunId` 对应 run；
-- 如果 GC 发现 reaper 未覆盖的残留，调用 `lab_cleanup` 触发一次确定性清理并复验；GC 失败/超时不重试、不阻塞节点失败落账。
+- Input: node info, timebox, termination record, the reaper's PID/job/GPU report, a summary of the worker's last conversation/logs;
+- Tools: read-only fs (read/glob/grep) + the **`lab_cleanup` tool** (deterministic cleanup actions implemented by the Host: e.g. rescanning worktree processes,
+  cleaning temp directories, requesting GPU release; GC can only "trigger", and the actual kill is still executed by Host code; see I15);
+- Output: a structured postmortem (`cause`, `leftovers`, `suggestedNextSteps`), written into the run matching `node.termination.gcRunId`;
+- If GC finds leftovers the reaper didn't cover, it calls `lab_cleanup` to trigger a deterministic cleanup and re-verify; GC failure/timeout is not retried and doesn't block recording the node failure.
 
-**为什么 GC 不是杀超时任务的人**：LLM 的调用可能挂、可能幻觉、可能被注入；超时是资源治理的硬边界，必须是纯代码。
-GC 的价值在「解释死因 + 清理语义层面的残局 + 给专家组建议」，而不是 kill 本身。
+**Why GC isn't the one that kills timed-out tasks**: LLM calls can hang, hallucinate, or be injected; timeouts are a hard boundary of resource governance and must be pure code.
+GC's value is in "explaining the cause of death + cleaning up the semantic-level mess + advising the expert panel", not the kill itself.
 
-### 每节点 timebox 的选择
+### Choosing a per-node timebox
 
-- 项目默认 `nodeTimeoutMs = 10min`（绝大多数实验步骤应尽快完成）；
-- **创建节点时可选执行时间**：用户手动加后继/编辑 proposed 时可选 5/10/30/60/自定义分钟；
-  advisor 的提案 schema 增加 `timeboxMinutes`，Host 校验在 `[1, maxNodeTimeoutMs/60000]` 内；
-- 上限 `maxNodeTimeoutMs = 4h`（可配）；节点记录 `timeboxMs`，重试时重置新的 deadline；
-- 状态机里 `running → failed(stage='timeout')`，专家组快照会带上「超时 + 部分报告 + reaper 报告」，由 advisor 决定：
-  拆小任务/延长 timebox 重试/换一条路/放弃该分支。
+- Project default `nodeTimeoutMs = 10min` (most experiment steps should finish quickly);
+- **Execution time selectable at node creation**: users can pick 5/10/30/60/custom minutes when manually adding successors/editing proposed;
+  the advisor's proposal schema adds `timeboxMinutes`, validated by the Host to be within `[1, maxNodeTimeoutMs/60000]`;
+- Upper limit `maxNodeTimeoutMs = 4h` (configurable); the node records `timeboxMs`, and retries reset a new deadline;
+- In the state machine `running → failed(stage='timeout')`, the expert-panel snapshot carries "timeout + partial report + reaper report", and the advisor decides:
+  split the task / retry with a longer timebox / take another route / abandon the branch.
 
-### 崩溃恢复与重入
+### Crash recovery and re-entry
 
-- 插件加载时扫描所有 `status=running` 节点：若 `startedAt + timeboxMs <= now` → **立即执行同一终止序列**（Agent 已不在，直接做进程/job/GPU 回收）；
-- 否则重新登记 deadline 继续监控；
-- 终止序列本身是幂等的：重复触发会复用已有 `termination` 记录，不重复 spawn GC。
+- At plugin load, scan all `status=running` nodes: if `startedAt + timeboxMs <= now` → **run the same termination sequence immediately** (the agent is gone, so do process/job/GPU reaping directly);
+- otherwise re-register the deadline and keep monitoring;
+- The termination sequence itself is idempotent: repeated triggers reuse the existing `termination` record and don't spawn GC again.
 
-### 可复用性（建议贡献给 DSH）
+### Reusability (suggested contribution to DSH)
 
-这套「deadline 注册表 + 确定性终止序列 + 可验证回收」可以抽成 DSH 的通用 Host 服务
-（例如 `ctx.termination.arm(owner, deadline, handler)`），供任何长时间运行能力复用。
-MVP 先在插件内实现为 `Watchdog`/`Reaper` 组件，接口设计保持中立，未来可上游化或拆成独立包。
+This "deadline registry + deterministic termination sequence + verifiable reaping" could be extracted into a generic DSH Host service
+(e.g. `ctx.termination.arm(owner, deadline, handler)`) for any long-running capability to reuse.
+The MVP implements it first as `Watchdog`/`Reaper` components inside the plugin, with a neutral interface design, so it can be upstreamed or split into a separate package later.
 
 ---
 
-## 10. 与 DSH 扩展点的映射（实现依据）
+## 10. Mapping to DSH extension points (implementation basis)
 
-| 需求 | DSH 机制 | 证据 / 注意 |
+| Need | DSH mechanism | Evidence / notes |
 |---|---|---|
-| 节点 = subagent 会话 | `ctx.subagents.startActivation({ provider:'spawn', delivery:'caller', signal, childId?, request:{ parent: nodeAnchorAgent, cwd: worktreePath, prompt, agentPreset:'lab-worker', agentOptions, outputSchema } })` → `{ childId, messageId?, result, dispose }` | `dsh-subagent/lib/types/types.d.ts`；`dsh-workflow-ptc/lib/index.js` 的 `startChild` 是最接近的范例。**不要传 `maxDepth`**：子级 depth=parent+1，传 0 会直接抛 `SubagentDepthError`；递归已由 preset 无 delegation 工具阻止 |
-| 节点 sandbox 边界（anchor） | `ctx.agents.create({ sessionId: anchorSessionId, meta:{ cwd: worktreePath, origin:'subagent' }, setup: agentCtx => ctx.agentPresets.mount(agentCtx,'lab-controller') })`，再把它作为 worker 的 `parent`；启动后断言 `child.session.header.cwd === worktreePath` | sandbox 用 `session.header.cwd` 定边界（`dsh-sandbox-policy/lib/index.js`），而 subagent 子会话 header.cwd 继承 parent（`dsh-subagent/lib/index.js` 的 `childSessionMeta`），`request.cwd` 只改 workingDirectory 投影；**这是本设计必须引入 anchor 的原因** |
-| 完成信号 | `await activation.result` → `{ output, structured?, diagnostic?, stopReason }`；`subagent/end` 事件只有 `stopReason/lastAssistantMessage`，**不含 structured**，仅作观测 | 不要轮询 `agent/status`；继续对话的完成信号是 `session/event` 里的 `turn/end`（只认 `reason.kind==='completed'`） |
-| 项目控制器 / 节点 anchor（parent Agent） | 项目级：`agents.create({ sessionId: project.controllerSessionId, meta:{ cwd: repoRoot, origin:'subagent' }, setup: mount('lab-controller') })`，给 advisor/scheduler 当 parent；节点级：`NodeRecord.anchorSessionId` 的 anchor 给 worker 当 parent。两者都可 `agents.resume({ resumeSessionId })` 冷恢复 | `dsh-api-session-controller/lib/index.js` 的 `composeAgent` 是范例；`meta.agentPreset` 只是元数据，**必须 setup 里显式 mount** |
-| 继续对话 | `ctx.subagents.sendMessage(nodeAnchorAgent, node.sessionId, content, { signal })`（仅相邻 parent↔child；子会话冷/驻留均可） | sender 必须是 live Agent —— 所以需要 node anchor；冷恢复的继续对话**不会**再挂 `structured_output`，Host 用最后 assistant 文本更新 reportText |
-| 角色隔离（人格/工具） | bundle patch 数组插入独立的 `presets.patch.yml`，内含 4 个 `@deepseek-ai/dsh-agent-preset` 行（`lab-worker`/`lab-advisor`/`lab-scheduler`/`lab-controller`），`config.plugins` 列出 persona 与工具子行；`startActivation.request.agentPreset` 指定 | `dsh-web-app/package.json` 的 `dsh.bundle.patch` 数组是范例；`dsh-web-app/presets/standard.patch.yml` 是 preset 写法模板；preset 不能声明模型，模型走 `agentOptions` |
-| 结构化输出 | `startActivation.request.outputSchema`（ObjectJsonSchema）→ 子代理获得 `structured_output` 工具，`result.structured` 为校验后的值。schema 必须落在 DSH 支持的子集内（`type/properties/required/additionalProperties(boolean)/items/enum/const/oneOf/description/title/default/examples`；`additionalProperties` 不能是 schema） | `dsh-tools/lib/index.js` 的 `assertObjectJsonSchema`；不合法时 `startActivation` 直接抛 `UNSUPPORTED_SCHEMA`，需要兜底解析 |
-| 人工确认档 | `advisor.acceptMode='confirm'`：advisor 提案写成 `proposed` 节点（无 worktree/session），用户批准后 Host 执行「commit 父 → tag/seal → 转 planned」，拒绝则删除提案。调度器只读 `planned`，所以待确认不阻塞其他节点 | 01 §6「人工确认档」；命令 `node.approve` / `node.reject`；自动挡有 `waitingConfirmation` 状态 |
-| **确定性超时终止** | `childAgent.cancel({kind:'parent'})` + `activation.dispose()`（bounded）+ `ctx.subagents.interrupt/drainChildren` + `ctx.jobs.list(sessionId)`/`ctx.jobs.kill(...)` + OS 进程回收（读 `/proc/<pid>/cwd` 匹配 worktree，SIGTERM→SIGKILL）+ `nvidia-smi` GPU 验证；资源释放放 `finally` | `dsh-agent` 的 `Agent.cancel`、`dsh-subagent` 的 `interrupt/drainChildren`、`dsh-jobs` 的 `list/kill`；Linux 主路径，macOS best-effort；见 01 §9.1 |
-| **GC 善后 Agent** | 终止完成后异步 spawn `lab-gc`（一次性），只读工具 + `lab_cleanup`（Host 确定性清理动作）→ 结构化 postmortem；不阻塞资源释放 | preset `lab-gc`；`lab_cleanup` 的实际 kill 仍走 Reaper 代码（I15） |
-| 模型选择 | 每次 activation 传 `agentOptions:{provider,model,reasoningEffort}`；缺省用 `ctx.agentDefaultModel.currentSelection()` | `dsh-agent` 类型；模型可以按角色配置 |
-| 状态持久化 | `ctx.storageDomain.open({ name:'metainfer_research_lab', version:1, layout:'per-record', tables:{...} })` + `KvTable.get/put/delete/update/entries`；value schema 用 `zod`；无 watch，用 `project.revision` 轮询 | `dsh-storage-domain`、`dsh-storage-json`；落在 `$DSH_HOME/storages/metainfer_research_lab/`；per-record key 必须匹配 `^[a-zA-Z0-9_-]+$`（用 `__` 拼接） |
-| UI 数据通道 | Host `ctx.connection.fetch.register({ path:'/api/metainfer-research-lab/...', methods:['GET','POST'], requestBody:'buffered', fetch:(request)=>Promise<Response> })`；路由位于 Connection 的鉴权栅栏后（仅 owner Peer 可达，其余 403）；Client 同源 `fetch` | 比 `@Remote`/typert 可靠：后者需要 DSH 构建期生成的 descriptor，本地 bundle 不适用。路由是**精确路径**（GET/HEAD/POST），所以用少量路由 + `POST /commands` 分发 |
-| 全屏面板 | Client 插件向 `main`（keyed slot，中央面板）注册 `metainfer-research-lab` key，并向 `sidebar.panellist` 注册图标入口 | 具体注册签名见 03 文档；Client 通过 `dsh.client` 字段声明 |
-| 会话历史 | `ctx.sessionQuery.readSession(id)` / `readSurface(id)`（冷读，含已结束会话）；`ctx.sessions.get(id)?.deriveMessages()`（活读） | `dsh-session-query` README；UI 抽屉据此渲染 |
-| 并发容量 | `maxActiveSubagents` 是**每棵 activation 树**的容量（默认 8）。本设计 worker 各挂 node anchor、advisor/scheduler 挂项目 controller，因此它通常不是瓶颈；真正的并发限制是 `maxRunningNodes` 与资源池 | `dsh-subagent/README.md`；Settings → Subagent 可调 |
-| 沙箱 | `ctx.sandboxPolicy.resolve({ session })` 用**会话 header.cwd** 作为 `workspace-write` 边界（不是 workingDirectory 投影）；部署默认模式需为 `workspace-write`。节点通过 per-node anchor 让 worker 的 header.cwd = worktree | `dsh-sandbox-policy/lib/index.js`；本机部署默认 `workspace-write` |
+| Node = subagent session | `ctx.subagents.startActivation({ provider:'spawn', delivery:'caller', signal, childId?, request:{ parent: nodeAnchorAgent, cwd: worktreePath, prompt, agentPreset:'lab-worker', agentOptions, outputSchema } })` → `{ childId, messageId?, result, dispose }` | `dsh-subagent/lib/types/types.d.ts`; `startChild` in `dsh-workflow-ptc/lib/index.js` is the closest example. **Don't pass `maxDepth`**: child depth=parent+1, and passing 0 throws `SubagentDepthError` immediately; recursion is already prevented by the preset having no delegation tools |
+| Node sandbox boundary (anchor) | `ctx.agents.create({ sessionId: anchorSessionId, meta:{ cwd: worktreePath, origin:'subagent' }, setup: agentCtx => ctx.agentPresets.mount(agentCtx,'lab-controller') })`, then use it as the worker's `parent`; after start assert `child.session.header.cwd === worktreePath` | The sandbox uses `session.header.cwd` as the boundary (`dsh-sandbox-policy/lib/index.js`), and a subagent child session's header.cwd inherits from the parent (`childSessionMeta` in `dsh-subagent/lib/index.js`), while `request.cwd` only changes the workingDirectory projection; **this is why this design must introduce the anchor** |
+| Completion signal | `await activation.result` → `{ output, structured?, diagnostic?, stopReason }`; the `subagent/end` event only has `stopReason/lastAssistantMessage`, **no structured**, for observation only | Don't poll `agent/status`; the completion signal for a continued conversation is `turn/end` in `session/event` (only `reason.kind==='completed'` counts) |
+| Project controller / node anchor (parent agents) | Project level: `agents.create({ sessionId: project.controllerSessionId, meta:{ cwd: repoRoot, origin:'subagent' }, setup: mount('lab-controller') })`, as the parent of advisor/scheduler; node level: the anchor of `NodeRecord.anchorSessionId` as the worker's parent. Both can be cold-resumed with `agents.resume({ resumeSessionId })` | `composeAgent` in `dsh-api-session-controller/lib/index.js` is the example; `meta.agentPreset` is only metadata, **you must mount explicitly in setup** |
+| Continue conversation | `ctx.subagents.sendMessage(nodeAnchorAgent, node.sessionId, content, { signal })` (adjacent parent↔child only; child sessions may be cold or resident) | The sender must be a live agent, hence the node anchor; a cold-resumed continued conversation **does not** re-attach `structured_output`, so the Host updates reportText from the last assistant text |
+| Role isolation (persona/tools) | A bundle patch array inserts a separate `presets.patch.yml` with 4 `@deepseek-ai/dsh-agent-preset` rows (`lab-worker`/`lab-advisor`/`lab-scheduler`/`lab-controller`), whose `config.plugins` lists the persona and tool sub-rows; selected via `startActivation.request.agentPreset` | The `dsh.bundle.patch` array in `dsh-web-app/package.json` is the example; `dsh-web-app/presets/standard.patch.yml` is the preset template; presets can't declare models, models go through `agentOptions` |
+| Structured output | `startActivation.request.outputSchema` (ObjectJsonSchema) → the subagent gets a `structured_output` tool, and `result.structured` is the validated value. The schema must stay within the subset DSH supports (`type/properties/required/additionalProperties(boolean)/items/enum/const/oneOf/description/title/default/examples`; `additionalProperties` cannot be a schema) | `assertObjectJsonSchema` in `dsh-tools/lib/index.js`; when invalid, `startActivation` throws `UNSUPPORTED_SCHEMA` immediately, so a fallback parse is needed |
+| Human-confirmation tier | `advisor.acceptMode='confirm'`: advisor proposals are written as `proposed` nodes (no worktree/session); after user approval the Host runs "commit parent → tag/seal → move to planned", and rejection deletes the proposal. The scheduler only reads `planned`, so pending items don't block other nodes | 01 §6 "Human-confirmation tier"; commands `node.approve` / `node.reject`; auto mode has a `waitingConfirmation` state |
+| **Deterministic timeout termination** | `childAgent.cancel({kind:'parent'})` + `activation.dispose()` (bounded) + `ctx.subagents.interrupt/drainChildren` + `ctx.jobs.list(sessionId)`/`ctx.jobs.kill(...)` + OS process reaping (read `/proc/<pid>/cwd` to match the worktree, SIGTERM→SIGKILL) + `nvidia-smi` GPU verification; resource release in `finally` | `Agent.cancel` of `dsh-agent`, `interrupt/drainChildren` of `dsh-subagent`, `list/kill` of `dsh-jobs`; Linux main path, macOS best-effort; see 01 §9.1 |
+| **GC cleanup agent** | After termination, spawn `lab-gc` asynchronously (one-shot), read-only tools + `lab_cleanup` (Host deterministic cleanup action) → structured postmortem; does not block resource release | preset `lab-gc`; the actual kill of `lab_cleanup` still goes through Reaper code (I15) |
+| Model selection | Pass `agentOptions:{provider,model,reasoningEffort}` on each activation; default `ctx.agentDefaultModel.currentSelection()` | `dsh-agent` types; models can be configured per role |
+| State persistence | `ctx.storageDomain.open({ name:'metainfer_research_lab', version:1, layout:'per-record', tables:{...} })` + `KvTable.get/put/delete/update/entries`; value schemas with `zod`; no watch, poll with `project.revision` | `dsh-storage-domain`, `dsh-storage-json`; lands in `$DSH_HOME/storages/metainfer_research_lab/`; per-record keys must match `^[a-zA-Z0-9_-]+$` (joined with `__`) |
+| UI data channel | Host `ctx.connection.fetch.register({ path:'/api/metainfer-research-lab/...', methods:['GET','POST'], requestBody:'buffered', fetch:(request)=>Promise<Response> })`; routes sit behind Connection's auth fence (reachable only by the owner Peer, 403 for others); Client uses same-origin `fetch` | More reliable than `@Remote`/typert: those need descriptors generated at DSH build time, not applicable to local bundles. Routes are **exact paths** (GET/HEAD/POST), so use a few routes + `POST /commands` dispatch |
+| Full-screen panel | The Client plugin registers the `metainfer-research-lab` key in `main` (keyed slot, central panel) and an icon entry in `sidebar.panellist` | Exact registration signatures in doc 03; the Client is declared via the `dsh.client` field |
+| Session history | `ctx.sessionQuery.readSession(id)` / `readSurface(id)` (cold read, incl. finished sessions); `ctx.sessions.get(id)?.deriveMessages()` (live read) | `dsh-session-query` README; the UI drawer renders from this |
+| Concurrency capacity | `maxActiveSubagents` is the capacity **per activation tree** (default 8). In this design workers each hang under a node anchor and advisor/scheduler under the project controller, so it's usually not a bottleneck; the real concurrency limits are `maxRunningNodes` and the resource pools | `dsh-subagent/README.md`; adjustable in Settings → Subagent |
+| Sandbox | `ctx.sandboxPolicy.resolve({ session })` uses the **session header.cwd** as the `workspace-write` boundary (not the workingDirectory projection); the deployment default mode must be `workspace-write`. Nodes use a per-node anchor so the worker's header.cwd = worktree | `dsh-sandbox-policy/lib/index.js`; local deployment defaults to `workspace-write` |
 
 ---
 
-## 11. 备选方案与取舍（为什么不用现成机制）
+## 11. Alternatives and trade-offs (why not use existing mechanisms)
 
-| 现成机制 | 为什么不用 | 本方案的差异 |
+| Existing mechanism | Why not | How this design differs |
 |---|---|---|
-| DSH `workflow` 工具（脚本化 fan-out） | 一次性 JS 脚本，运行结束即消失；无持久 DAG、无人工中途介入、无资源调度器、无 worktree 版本绑定 | 持久化 DAG + 每节点 Git 版本 + 人工 Step/继续对话 |
-| DSH Agent Teams（`spawn_teammate` + 任务板） | 面向「协作完成一个任务」，任务板不表达实验版本；无 worktree、无资源池 | 任务 = 实验节点，天然带 commit 与封存 |
-| DSH schedule（提醒/定时任务） | 只是提醒，没有 DAG 语义与执行编排 | 自动循环自带状态机、预算与熔断 |
-| 直接 `fork` 会话 | fork 复制对话上下文、共享同一工作目录，无法并行实验 | 每节点独立 worktree + 全新上下文（spawn） |
-| 纯外部脚本调 DSH CLI | 无法复用 Web GUI 扩展点、会话/审批/sandbox 集成成本高 | 作为 DSH 原生插件，UI 与服务在同一进程 |
+| DSH `workflow` tool (scripted fan-out) | A one-shot JS script that vanishes when done; no persistent DAG, no human mid-course intervention, no resource scheduler, no worktree version binding | Persistent DAG + per-node Git versions + human Step/continued conversation |
+| DSH Agent Teams (`spawn_teammate` + task board) | Aimed at "collaborating to finish one task"; the task board doesn't express experiment versions; no worktrees, no resource pools | Task = experiment node, naturally carrying a commit and sealing |
+| DSH schedule (reminders/timed tasks) | Just reminders, no DAG semantics or execution orchestration | The auto loop has its own state machine, budgets and circuit breakers |
+| Forking sessions directly | Fork copies the conversation context and shares the same working directory, so experiments can't run in parallel | Independent worktree + fresh context per node (spawn) |
+| Pure external scripts calling the DSH CLI | Can't reuse Web GUI extension points; high integration cost for sessions/approval/sandbox | As a native DSH plugin, UI and service live in the same process |
 
-**核心取舍**：结构（DAG/资源/版本）由确定性 Host 代码保证，LLM 只负责「下一步做什么」与「先跑哪个」。
-这把科研中最难自动化的部分（判断与决策）交给 Agent，把最容易出错的部分（状态、并发、版本）交给代码。
-
----
-
-## 12. 被推迟的设计（v2 路线，不影响 MVP 数据结构）
-
-1. **多父节点汇合 + 分支合并（必然方向）**：节点改为 `parentIds: string[]`。Host 创建 integration worktree：
-   以「第一父」的 commit 为基版本，把其他父的 `dshex/...` 分支合入（`git merge --no-ff` / cherry-pick），冲突处理分层：
-   - **v2.0（人在环路）**：merge 节点绑定一个**交互式 merge Agent 会话**——它负责侦察冲突、给出合并方案，
-     由用户在对话里确认取舍；Host 只执行用户确认后的合并命令，然后 commit 成 merge 节点。UI 支持「双击 merge 节点继续对话」。
-   - v2.1：常规冲突（如 lockfile、格式化）由 merge Agent 自动解决；语义冲突仍走人审。
-   - 数据结构：`parentIds[]` + `mergeInfo { baseParent, mergedParents[], strategy }`；DAG 布局支持汇合点。
-2. **专家组多 Agent 对抗 + 异构模型**：`advisor.reviewers: [{ lens, model, weight }]`，Host 并行 spawn N 个 reviewer
-   （方法论 / 可行性 / 新颖性 / 复现性 等视角），**每个 reviewer 可指定不同 provider/model**，以规避单一模型盲区；
-   汇总阶段：`aggregation='meta'`（再跑一个 meta-reviewer）或 `'host'`（按 `(parentId, promptHash)` 去重 + 权重排序）。
-   输出 schema 与单 advisor 完全兼容；`acceptMode='confirm'` 可直接复用在汇总结果上。
-3. **真实资源隔离**：GPU 用 `nvidia-smi`/cgroup 做硬校验；容器化 worker；节点级资源时长计费。
-4. **节点级工具/环境**：每个节点声明环境（conda env、数据集挂载、镜像），Host 启动前准备。
-5. **成本预算**：从 session 日志统计 token 花费，按项目/自动循环限额。
-6. **DAG 编辑**：拖拽创建边、节点重命名、批量扇出。
-7. **多仓库/远程推送**：实验完成后把分支/tag push 到远端，形成 PR 式审阅。
-8. **宿主级外部 supervisor**：L2 watchdog 在 Host 进程内；若 Host 事件循环整体卡死，需要外部进程监控
-   （心跳文件/Unix socket + 超时后重启 Host）。MVP 明确不解决，列为运维层 v2；
-   同时建议把 §9.1 的确定性终止序列抽成 DSH 通用 `ctx.termination` 服务。
+**Core trade-off**: structure (DAG/resources/versions) is guaranteed by deterministic Host code, and the LLM is only responsible for "what to do next" and "what to run first".
+This hands the hardest-to-automate part of research (judgment and decisions) to agents, and the most error-prone part (state, concurrency, versions) to code.
 
 ---
 
-## 附：独立评审后的修订记录（2026-10-23，DSH 0.2.1-rc.2）
+## 12. Deferred designs (v2 roadmap, not affecting MVP data structures)
 
-| 原设计 | 源码级问题 | 修订 |
+1. **Multi-parent merges + branch merging (inevitable direction)**: nodes become `parentIds: string[]`. The Host creates an integration worktree:
+   using the "first parent"'s commit as the base, merge the other parents' `dshex/...` branches in (`git merge --no-ff` / cherry-pick), with layered conflict handling:
+   - **v2.0 (human in the loop)**: the merge node is bound to an **interactive merge agent session**: it scouts conflicts and proposes a merge plan,
+     and the user confirms the choices in the conversation; the Host only runs the merge commands the user confirmed, then commits it as the merge node. The UI supports "double-click the merge node to continue the conversation".
+   - v2.1: routine conflicts (e.g. lockfiles, formatting) are resolved automatically by the merge agent; semantic conflicts still go to human review.
+   - Data structure: `parentIds[]` + `mergeInfo { baseParent, mergedParents[], strategy }`; the DAG layout supports merge points.
+2. **Adversarial multi-agent expert panel + heterogeneous models**: `advisor.reviewers: [{ lens, model, weight }]`; the Host spawns N reviewers in parallel
+   (methodology / feasibility / novelty / reproducibility perspectives, etc.), and **each reviewer can specify a different provider/model** to avoid a single model's blind spots;
+   aggregation stage: `aggregation='meta'` (run one more meta-reviewer) or `'host'` (dedup by `(parentId, promptHash)` + sort by weight).
+   The output schema is fully compatible with the single advisor; `acceptMode='confirm'` can be reused directly on the aggregated result.
+3. **Real resource isolation**: hard GPU checks with `nvidia-smi`/cgroup; containerized workers; per-node resource-time billing.
+4. **Per-node tools/environments**: each node declares an environment (conda env, dataset mounts, image), prepared by the Host before start.
+5. **Cost budgets**: count token spend from session logs, with limits per project/auto loop.
+6. **DAG editing**: drag to create edges, rename nodes, batch fan-out.
+7. **Multiple repos/remote push**: push branches/tags to the remote after experiments complete, enabling PR-style review.
+8. **Host-level external supervisor**: the L2 watchdog is inside the Host process; if the Host event loop hangs entirely, external process monitoring is needed
+   (heartbeat file/Unix socket + restart the Host after a timeout). The MVP explicitly doesn't solve this and lists it as ops-layer v2;
+   it's also suggested to extract §9.1's deterministic termination sequence into a generic DSH `ctx.termination` service.
+
+---
+
+## Appendix: revision record after independent review (2026-10-23, DSH 0.2.1-rc.2)
+
+| Original design | Source-level problem | Revision |
 |---|---|---|
-| worker 直接挂 project controller，`request.cwd=worktree` | 子会话 header.cwd 继承 parent（`childSessionMeta`），sandbox 用 `session.header.cwd` 而非 workingDirectory 投影 → 可写边界其实是 repoRoot，worktree 反而不可写 | 引入 **per-node anchor Agent**（root，cwd=worktree）作为 worker 的 parent；启动后断言 `child.session.header.cwd === worktreePath` |
-| activation 传 `maxDepth: 0` | 子级 depth = parent+1，0 → `SubagentDepthError`，每次激活必失败 | 删除 `maxDepth`；递归由「preset 无 delegation 工具」阻止 |
-| nodes/runs/events key 用 `<projectId>/<id>` | per-record key 必须匹配 `^[a-zA-Z0-9_-]+$`，含 `/` 会被拒 | 改为 `${projectId}__${id}` |
-| storage domain 名 `research-lab` | `UNIT_NAME_RE = ^[a-z][a-z0-9_]*$`，连字符非法 | 改为 `metainfer_research_lab` |
-| advisor `needs` 用 map + `additionalProperties` schema | DSH schema 子集要求 `additionalProperties` 是布尔值 | 改成 `[{key, amount}]` 数组 |
-| 「`subagent/end` 含结构化输出」 | 该事件只有 runId/stopReason/lastAssistantMessage | 完成以 `activation.result.structured` 为准；事件仅观测 |
-| controller 会话 id 未持久化 | 冷恢复/`sendMessage` 需要精确的 live parent 会话 id | `ProjectRecord.controllerSessionId`、`NodeRecord.anchorSessionId`、`node.sessionId` 全部预分配并持久化 |
-| follow-up 也要求 `structured_output` | 冷恢复不重新挂 structured runtime，follow-up 没有该工具 | follow-up 用纯文本模板，Host 用最后 assistant 文本更新 `reportText` |
-| 崩溃恢复把任意 `turn/end` 当成功 | `TurnEndReason` 有 interrupted/aborted/error/max-tokens | 只认 `reason.kind === 'completed'` |
-| Host 只声明 `inject:['connection']` | 还依赖 storageDomain/agents/agentPresets/subagents/sessionQuery/sessions/sandboxPolicy/agentDefaultModel/subprocess | 补全 inject 列表 |
-| GET 与 POST 分别注册同一精确路径 | 精确 Fetch 路由按 path 去重，第二次注册被拒 | 单次注册 `methods:['GET','POST']` |
-| 节点缺 `successCriteria` 字段 | 提示词/UI/advisor schema 用到但记录未存 | `NodeRecord.successCriteria?: string` |
-| `node.remove` 可删唯一子节点 | 会让「sealed 由 children 派生」失效 | MVP 删除「移除节点」操作，cancelled 仅只读保留 |
-| `node.retry` 统一发 follow-up | 启动阶段失败没有 `sessionId` | 分支：无 session → `failed→planned` 重跑；有 session → follow-up |
-| 封存顺序两处矛盾 | 「先封存再写子」vs「先写子再封存」 | 统一：commit 父 → 写子 → 封存（tag 幂等，reconcile 补做） |
-| 自动挡会被 cycle 自己产生的变化触发 | 自激/空转 | 事件带 `cycleId`（外部为 null），cycle 内事件忽略；cycle 末尾显式 `maybeScheduleNext()` |
-| events 无界增长 | per-record 打开项目会全量加载 | 每项目保留最近 5000 条，旧事件删除（节点/运行记录仍保留结果） |
-| 「Host 零依赖」与 zod 冲突 | storageDomain 的 valueSchema 需要 zod | bundle 声明 `zod` 依赖；本地链接安装先 `pnpm install`；不 import DSH 包 |
+| Worker hangs directly under the project controller, `request.cwd=worktree` | The child session's header.cwd inherits from the parent (`childSessionMeta`), and the sandbox uses `session.header.cwd` rather than the workingDirectory projection → the writable boundary is actually repoRoot, and the worktree ends up not writable | Introduce a **per-node anchor agent** (root, cwd=worktree) as the worker's parent; after start assert `child.session.header.cwd === worktreePath` |
+| Activation passes `maxDepth: 0` | Child depth = parent+1, 0 → `SubagentDepthError`, every activation fails | Remove `maxDepth`; recursion is prevented by "the preset has no delegation tools" |
+| nodes/runs/events keys use `<projectId>/<id>` | per-record keys must match `^[a-zA-Z0-9_-]+$`, and `/` is rejected | Changed to `${projectId}__${id}` |
+| Storage domain name `research-lab` | `UNIT_NAME_RE = ^[a-z][a-z0-9_]*$`, hyphens are illegal | Changed to `metainfer_research_lab` |
+| advisor `needs` uses a map + an `additionalProperties` schema | The DSH schema subset requires `additionalProperties` to be a boolean | Changed to an array `[{key, amount}]` |
+| "`subagent/end` contains the structured output" | The event only has runId/stopReason/lastAssistantMessage | Completion relies on `activation.result.structured`; the event is observation only |
+| Controller session id not persisted | Cold resume/`sendMessage` need the exact live parent session id | `ProjectRecord.controllerSessionId`, `NodeRecord.anchorSessionId`, `node.sessionId` all pre-allocated and persisted |
+| Follow-ups also require `structured_output` | Cold resume doesn't re-attach the structured runtime, so follow-ups don't have the tool | Follow-ups use a plain-text template, and the Host updates `reportText` from the last assistant text |
+| Crash recovery treats any `turn/end` as success | `TurnEndReason` has interrupted/aborted/error/max-tokens | Only `reason.kind === 'completed'` counts |
+| Host only declares `inject:['connection']` | Also depends on storageDomain/agents/agentPresets/subagents/sessionQuery/sessions/sandboxPolicy/agentDefaultModel/subprocess | Complete the inject list |
+| GET and POST registered separately on the same exact path | Exact Fetch routes are deduplicated by path, so the second registration is rejected | Register once with `methods:['GET','POST']` |
+| Nodes lack a `successCriteria` field | Used by prompts/UI/advisor schema but not stored in the record | `NodeRecord.successCriteria?: string` |
+| `node.remove` can delete the only child | Would break "sealed is derived from children" | MVP removes the "remove node" operation; cancelled is kept read-only |
+| `node.retry` always sends a follow-up | Start-stage failures have no `sessionId` | Branch: no session → rerun via `failed→planned`; with session → follow-up |
+| Two contradictory sealing orders | "seal first then write child" vs "write child first then seal" | Unified: commit parent → write child → seal (tag idempotent, reconcile redoes it) |
+| Auto mode gets triggered by changes the cycle itself produced | Self-excitation/idle spinning | Events carry `cycleId` (null for external), in-cycle events ignored; the end of a cycle explicitly calls `maybeScheduleNext()` |
+| Events grow unbounded | Opening a project with per-record loads everything | Keep the latest 5000 per project, delete old events (node/run records still keep results) |
+| "Host has zero dependencies" conflicts with zod | storageDomain's valueSchema needs zod | The bundle declares the `zod` dependency; run `pnpm install` before a local link install; don't import DSH packages |
 
 ---
 
-# 附：M3–V2 实现增补（2026-10-23）
+# Appendix: M3–V2 implementation additions (2026-10-23)
 
-## 数据模型增补
+## Data model additions
 
-- NodeRecord：`kind?: 'merge'`、`parentIds?: string[]`（merge 节点 2–4 个父节点，`parentId` 仍保留为首父）、
-  `merge?: { primaryParentId, parentIds, state: 'pending'|'conflict'|'clean'|'committed', conflictFiles, prepared, committedAt, headCommit }`、
-  `proposal?: { runId, rationale, expectedInfoGain, createdAt }`（confirm 模式 proposed）、
-  `review?: { reviewedAt, reviewedHeadCommit, runId, decision }`、`usage?: TokenUsage 聚合`、
-  `lastReport?`（交互式 merge 的最新 assistant 文本）、`approvedAt?`、`followUps[]`。
-- ProjectRecord：`mode: 'manual'|'auto'`；config 增补
-  `advisor{acceptMode,maxProposalsPerPass,ancestorDepth,maxPendingProposals,reviewers[]}`、
-  `auto{maxCycles,maxWallClockMs,idleCycleLimit,debounceMs,cooldownMs,maxTokens}`、
-  `models{worker,advisor,scheduler,controller,merge}`、`prompts{workerPrefix,advisor,scheduler}`、`git{authorName,authorEmail,remote}`。
-- 新表：`runs`（advisor/scheduler/gc 角色运行，含 lens/panelSize/usage/output/rejected/inputSnapshot）、
-  `cycles`（Step/自动循环记录：trigger、created/started、skipped、errors、advisorRunIds/schedulerRunId）。
+- NodeRecord: `kind?: 'merge'`, `parentIds?: string[]` (merge nodes have 2–4 parents, `parentId` still kept as the first parent),
+  `merge?: { primaryParentId, parentIds, state: 'pending'|'conflict'|'clean'|'committed', conflictFiles, prepared, committedAt, headCommit }`,
+  `proposal?: { runId, rationale, expectedInfoGain, createdAt }` (confirm-mode proposed),
+  `review?: { reviewedAt, reviewedHeadCommit, runId, decision }`, `usage?: aggregated TokenUsage`,
+  `lastReport?` (latest assistant text of an interactive merge), `approvedAt?`, `followUps[]`.
+- ProjectRecord: `mode: 'manual'|'auto'`; config additions
+  `advisor{acceptMode,maxProposalsPerPass,ancestorDepth,maxPendingProposals,reviewers[]}`,
+  `auto{maxCycles,maxWallClockMs,idleCycleLimit,debounceMs,cooldownMs,maxTokens}`,
+  `models{worker,advisor,scheduler,controller,merge}`, `prompts{workerPrefix,advisor,scheduler}`, `git{authorName,authorEmail,remote}`.
+- New tables: `runs` (advisor/scheduler/gc role runs, with lens/panelSize/usage/output/rejected/inputSnapshot),
+  `cycles` (Step/auto loop records: trigger, created/started, skipped, errors, advisorRunIds/schedulerRunId).
 
-## 角色与流程增补
+## Role and flow additions
 
-- **advisor panel**：`reviewers[]` 非空时并行运行多个 `lab-advisor`（不同 lens/模型），Host 汇总去重；
-  单 advisor 为默认。`acceptMode='confirm'` 时先建 proposed。
-- **merge 节点**：Host 侧 `git merge --no-ff --no-commit` 预合并到 worktree；冲突时 `lab-merge` 交互式 Agent
-  （无 structured_output，不自动完成）；人工确认后 `node.finish_merge` 校验并 stage 解决文件、提交 merge commit。
-- **auto 控制器**：2s 扫描 auto 项目，budget/暂停条件（maxCycles/maxWallClock/maxNodes/noProgress/idle/errors/maxTokens/awaitingConfirmation/hostRestarted），
-  审批/拒绝/重试后唤醒；`waiting` 不阻塞运行中/已批准节点。
-- **GC**：确定性终止后异步 `lab-gc` postmortem（不参与 kill/资源释放）。
-- **rebuild/reconcile**：插件加载时将 stale running 标记 failed(restart)。
+- **advisor panel**: when `reviewers[]` is non-empty, run several `lab-advisor`s in parallel (different lenses/models), aggregated and deduplicated by the Host;
+  a single advisor is the default. With `acceptMode='confirm'`, proposed nodes are created first.
+- **merge nodes**: the Host pre-merges into the worktree with `git merge --no-ff --no-commit`; on conflict, the interactive `lab-merge` agent
+  (no structured_output, doesn't complete on its own); after human confirmation, `node.finish_merge` validates and stages resolved files and commits the merge commit.
+- **auto controller**: scans auto projects every 2s, budget/pause conditions (maxCycles/maxWallClock/maxNodes/noProgress/idle/errors/maxTokens/awaitingConfirmation/hostRestarted),
+  woken after approve/reject/retry; `waiting` does not block running/approved nodes.
+- **GC**: async `lab-gc` postmortem after deterministic termination (takes no part in kills/resource release).
+- **rebuild/reconcile**: at plugin load, stale running nodes are marked failed(restart).
 
-## API 增补（Host，全部经 `connection.fetch` 注册、HTTP 200 信封）
+## API additions (Host, all registered via `connection.fetch`, HTTP 200 envelope)
 
-`GET /runs?projectId&runId`；commands：`project.step`、`project.delete`、`project.push`、`project.update`（config 合并）、
-`node.start/cancel/retry/message/successor/merge/finish_merge/approve/reject`、`auto.start/stop/resume`。
-Agent 工具 `metainfer_lab` 暴露同一批动作（含状态/transcript/runs/merge/push）。
+`GET /runs?projectId&runId`; commands: `project.step`, `project.delete`, `project.push`, `project.update` (config merge),
+`node.start/cancel/retry/message/successor/merge/finish_merge/approve/reject`, `auto.start/stop/resume`.
+The agent tool `metainfer_lab` exposes the same set of actions (incl. state/transcript/runs/merge/push).
 
-## 已知边界
+## Known boundaries
 
-- 交互式 merge 冲突解决由 Agent + 人工确认；多冲突文件分步策略、自动 rerere 留给 V2.x。
-- 真实 GPU 隔离/容器、DAG 拖拽布局、多仓库仍是后续路线图项；token 预算基于 DSH 报告的用量（无用量时不回退估算）。
+- Interactive merge conflict resolution is done by an agent + human confirmation; a step-by-step strategy for multiple conflicted files and automatic rerere are left to V2.x.
+- Real GPU isolation/containers, DAG drag-and-drop layout and multiple repos are still later roadmap items; the token budget is based on usage reported by DSH (no fallback estimation when usage is absent).
