@@ -1,99 +1,99 @@
-# 07 · 异步专家架构重构：实施计划
+# 07 · Async expert architecture refactor: implementation plan
 
-> **读者**：执行本次重构的编码 agent，以及审阅它的工程师。
-> **基线**：MetaInfer 仓库 `867d277`，子目录 `dsh-metainfer-research-lab/`（插件版本 0.11.0）。
-> **配套补丁**：`metainfer-lab-async-foundation.patch`（在仓库根目录 `git apply`），包含本计划第 0–3.5 阶段的地基代码和测试，见 §2。
-> **日期**：2026-11-09。
+> **Readers**: the coding agent carrying out this refactor, and the engineers reviewing it.
+> **Baseline**: MetaInfer repo `867d277`, subdirectory `dsh-metainfer-research-lab/` (plugin version 0.11.0).
+> **Companion patch**: `metainfer-lab-async-foundation.patch` (`git apply` at the repo root), containing the foundation code and tests for phases 0–3.5 of this plan; see §2.
+> **Date**: 2026-11-09.
 
-本文是一份可以直接执行的计划。每个工作包（WP）都写明了目标、改哪些文件、具体步骤、必须保持的不变式、测试和验收标准。按顺序做，遇到 §5 中标"需确认"的事项或 spike 结论推翻默认方案时停下来问人，其余情况按本文默认执行。
-
----
-
-## 目录
-
-- [0. 执行规则](#0-执行规则)
-- [1. 背景：为什么要重构，重构成什么](#1-背景为什么要重构重构成什么)
-- [2. 配套补丁里已经有什么](#2-配套补丁里已经有什么)
-- [3. 基线代码事实与已知缺陷](#3-基线代码事实与已知缺陷)
-- [4. 全局约束（不可违背）](#4-全局约束不可违背)
-- [5. 决定清单](#5-决定清单)
-- [6. 目标架构与代码布局](#6-目标架构与代码布局)
-- [7. 核心契约](#7-核心契约)
-- [8. 存储与迁移](#8-存储与迁移)
-- [9. 开关（feature flags）](#9-开关feature-flags)
-- [10. 阶段与工作包](#10-阶段与工作包)
-- [11. 测试、模拟器与不变式](#11-测试模拟器与不变式)
-- [12. 切换与回滚](#12-切换与回滚)
-- [13. 可观测性：事件目录与指标](#13-可观测性事件目录与指标)
-- [14. 风险与 spike 结论的分支处理](#14-风险与-spike-结论的分支处理)
-- [15. 完工定义](#15-完工定义)
-- [附录 A. 设计记录条目到工作包的映射](#附录-a-设计记录条目到工作包的映射)
-- [附录 B. 文件改动索引](#附录-b-文件改动索引)
+This is a directly executable plan. Each work package (WP) states its goal, which files to change, concrete steps, invariants to keep, tests and acceptance criteria. Work in order; stop and ask a human when you hit an item marked "to confirm" in §5 or when a spike conclusion overturns the default approach, and otherwise follow this doc's defaults.
 
 ---
 
-## 0. 执行规则
+## Contents
 
-1. **分支**：从 `refactor/async-foundation`（补丁所在分支）开始；每个阶段一个分支 `refactor/p<阶段号>-<主题>`，阶段验收通过后合并。
-2. **提交**：一个 WP 至少一个提交；提交信息以 WP 编号开头，例如 `P1.7c: migrate gc.js writes to executor`。不要把两个 WP 混在一个提交里。
-3. **每次提交前必须通过**：`npm test`（插件目录下运行）。新增的测试脚本加进 `package.json` 的 `test` 脚本。
-4. **进度记录**：维护 `docs/refactor/PROGRESS.md`，一张表：WP 编号、状态（todo / doing / done / blocked）、提交号、偏差说明。凡是没有按本文做的地方，都要在"偏差说明"里写清原因。
-5. **遵守仓库规则** `AGENTS.md`：不写一次性补丁，不写硬编码 id，不留临时脚本或调试路由；新功能要有数据层、通用 API、UI、成功路径和失败路径的测试、生命周期文档。
-6. **插件约束**（见 `index.js` 头注释）：不能 import `@deepseek-ai/*`，只能用 Node 内置模块、MCP SDK、`zod`；保持 Windows 兼容（路径用 `node:path`，不假设 `/`）。
-7. **界面文案**：任何新的 UI 文案同时更新 `locale/en.json` 和 `locale/zh.json`。
-8. **什么时候停下来问人**：
-   - §5 中状态为"需确认"的决定，在对应 WP 开工前确认；
-   - spike（P0.4–P0.8）的结论与 §14 中假设不符；
-   - 某阶段验收失败且两次尝试后仍定位不到原因；
-   - 需要删除或改写已存在的用户数据。
-   其余情况不要停，按本文默认执行，并在 PROGRESS.md 记录。
-9. **不做的事**：不要提前实现后续阶段的功能；不要为了让测试通过而放宽不变式；不要把 LLM 放进任何确定性组件（Executor、Projection、Dispatcher 安全包络、coordinator 规划器、Trigger Engine）。
+- [0. Execution rules](#0-execution-rules)
+- [1. Background: why refactor, and into what](#1-background-why-refactor-and-into-what)
+- [2. What the companion patch already contains](#2-what-the-companion-patch-already-contains)
+- [3. Baseline code facts and known defects](#3-baseline-code-facts-and-known-defects)
+- [4. Global constraints (inviolable)](#4-global-constraints-inviolable)
+- [5. Decision list](#5-decision-list)
+- [6. Target architecture and code layout](#6-target-architecture-and-code-layout)
+- [7. Core contracts](#7-core-contracts)
+- [8. Storage and migration](#8-storage-and-migration)
+- [9. Switches (feature flags)](#9-switches-feature-flags)
+- [10. Phases and work packages](#10-phases-and-work-packages)
+- [11. Tests, simulator and invariants](#11-tests-simulator-and-invariants)
+- [12. Cutover and rollback](#12-cutover-and-rollback)
+- [13. Observability: event catalog and metrics](#13-observability-event-catalog-and-metrics)
+- [14. Risks and branching on spike conclusions](#14-risks-and-branching-on-spike-conclusions)
+- [15. Definition of done](#15-definition-of-done)
+- [Appendix A. Mapping design record items to work packages](#appendix-a-mapping-design-record-items-to-work-packages)
+- [Appendix B. File change index](#appendix-b-file-change-index)
 
 ---
 
-## 1. 背景：为什么要重构，重构成什么
+## 0. Execution rules
 
-### 1.1 现在的架构
+1. **Branches**: start from `refactor/async-foundation` (the branch with the patch); one branch per phase, `refactor/p<phase>-<topic>`, merged after the phase passes acceptance.
+2. **Commits**: at least one commit per WP; commit messages start with the WP number, e.g. `P1.7c: migrate gc.js writes to executor`. Don't mix two WPs in one commit.
+3. **Must pass before every commit**: `npm test` (run in the plugin directory). Add new test scripts to the `test` script in `package.json`.
+4. **Progress record**: maintain `docs/refactor/PROGRESS.md`, a table: WP number, status (todo / doing / done / blocked), commit hash, deviation notes. Anywhere you don't follow this doc, explain why in "deviation notes".
+5. **Follow the repo rules** in `AGENTS.md`: no one-off patches, no hard-coded ids, no leftover temp scripts or debug routes; new features need a data layer, a generic API, UI, tests for success and failure paths, and lifecycle docs.
+6. **Plugin constraints** (see the header comment of `index.js`): no importing `@deepseek-ai/*`, only Node built-in modules, the MCP SDK and `zod`; stay Windows-compatible (use `node:path` for paths, don't assume `/`).
+7. **UI copy**: any new UI copy updates both `locale/en.json` and `locale/zh.json`.
+8. **When to stop and ask a human**:
+   - decisions in §5 with status "to confirm" must be confirmed before the corresponding WP starts;
+   - a spike's (P0.4–P0.8) conclusion doesn't match the assumptions in §14;
+   - a phase fails acceptance and the cause still can't be located after two attempts;
+   - existing user data would need to be deleted or rewritten.
+   Otherwise don't stop; follow this doc's defaults and record in PROGRESS.md.
+9. **Things not to do**: don't implement later phases' features early; don't loosen invariants to make tests pass; don't put an LLM into any deterministic component (Executor, Projection, the Dispatcher safety envelope, the coordinator planner, the Trigger Engine).
 
-自动挡（`host/auto.js`）每 2 秒轮询一次，满足条件时跑一个 cycle（`host/orchestrator.js` `runCycle`）：
+---
+
+## 1. Background: why refactor, and into what
+
+### 1.1 The current architecture
+
+Auto mode (`host/auto.js`) polls every 2 seconds, and when conditions are met runs a cycle (`host/orchestrator.js` `runCycle`):
 
 ```
-advisor 评审团（多个 lens，Promise.all）──► scheduler LLM ──► 逐个 runtime.start
+advisor review panel (multiple lenses, Promise.all) ──► scheduler LLM ──► runtime.start one by one
 ```
 
-- advisor 输出提案，Host 校验后建子节点；scheduler 从 planned 节点里挑要启动的；启动是串行的。
-- GPU 来自本地资源池（`config.resourcePools` + `maxRunningNodes`），或者来自集群 coordinator（`host/cluster.js`，租约制）。排队的节点由 `runtime.pumpLeases` 每 2 秒轮询一次。
-- 状态写入分散在 `runtime`、`orchestrator`、`auto`、`gc`、`lab-service`、`reconcile` 六个文件里，一部分在 `withProjectLock` 内，一部分在锁外。
+- The advisor outputs proposals, and the Host creates child nodes after validation; the scheduler picks which planned nodes to start; starts are serial.
+- GPUs come from local resource pools (`config.resourcePools` + `maxRunningNodes`) or from the cluster coordinator (`host/cluster.js`, lease-based). Queued nodes are polled by `runtime.pumpLeases` every 2 seconds.
+- State writes are scattered across six files, `runtime`, `orchestrator`, `auto`, `gc`, `lab-service`, `reconcile`, some inside `withProjectLock` and some outside.
 
-### 1.2 设计讨论收敛出的目标
+### 1.2 The target the design discussion converged on
 
-"多个专家 + 确定性派发 + 共享 DAG"：
+"Multiple experts + deterministic dispatch + shared DAG":
 
-- **专家**（原 advisor 的泛化）是无状态激活的 LLM actor。它们读共享 DAG，只能**提交意图**，不能直接改状态。
-- **确定性内核**是唯一写者：校验意图、解决冲突、提交变更、发布事件。
-- **Dispatcher** 是可插拔接口。默认实现是确定性策略；将来可以是 LLM agent，甚至是跨机器和其他 agent 争论 GPU 的 agent。但 GPU 只能由 coordinator 签发，所有策略的决定都要经过内核的安全包络。
-- **coordinator** 演进为中心资源管理器：处理多机任务（全部机器同时空闲才能启动），用预留加回填防止大任务被饿死；签发前允许 agent 争论优先级。
-- **全量可追溯**：系统里的每个事件都保留；每次专家激活的输入和输出都记录在 DeepSeek harness（DSH）的会话系统里，不另建存储。
+- **Experts** (a generalization of the old advisor) are statelessly activated LLM actors. They read the shared DAG and can only **submit intents**, never change state directly.
+- The **deterministic kernel** is the only writer: it validates intents, resolves conflicts, commits changes, and publishes events.
+- The **Dispatcher** is a pluggable interface. The default implementation is a deterministic strategy; later it could be an LLM agent, or even an agent that argues over GPUs with other agents across machines. But GPUs can only be issued by the coordinator, and every strategy's decisions must pass the kernel's safety envelope.
+- The **coordinator** evolves into a central resource manager: it handles multi-machine tasks (start only when all machines are free at once), uses reservation plus backfill to prevent big tasks from starving; agents may argue over priority before issuance.
+- **Full traceability**: every event in the system is kept; the input and output of every expert activation are recorded in the DeepSeek harness (DSH) session system, with no separate storage.
 
-### 1.3 规模目标
+### 1.3 Scale targets
 
-按目标形态设计，不按当前项目（约 80 节点）的现状做取舍：
+Design for the target form, not trade-offs based on the current project (about 80 nodes):
 
-| 维度 | 目标 |
+| Dimension | Target |
 |---|---|
-| 单项目节点数 | 5,000（热节点）+ 归档不限 |
-| 并发专家 | 30–50 |
-| 项目数 | 多项目共享一个集群 |
-| GPU | 多机、多租户；单任务最多跨 8 台机器 |
-| 单次 commit 延迟 | p99 < 20 ms（5,000 节点） |
-| 容量释放到下一个节点启动 | < 1 s（事件驱动，本地）；< 3 s（集群，推送） |
-| 事件保留 | 永久 |
+| Nodes per project | 5,000 (hot nodes) + unlimited archive |
+| Concurrent experts | 30–50 |
+| Number of projects | Multiple projects sharing one cluster |
+| GPU | Multi-machine, multi-tenant; a single task spans up to 8 machines |
+| Single commit latency | p99 < 20 ms (5,000 nodes) |
+| Capacity freed to next node started | < 1 s (event-driven, local); < 3 s (cluster, push) |
+| Event retention | Forever |
 
 ---
 
-## 2. 配套补丁里已经有什么
+## 2. What the companion patch already contains
 
-补丁 `metainfer-lab-async-foundation.patch` 基于 `867d277`，在仓库根目录执行：
+The patch `metainfer-lab-async-foundation.patch` is based on `867d277` and applied at the repo root:
 
 ```bash
 git checkout -b refactor/async-foundation 867d277
@@ -101,44 +101,44 @@ git apply --index metainfer-lab-async-foundation.patch
 cd dsh-metainfer-research-lab && npm ci && npm test
 ```
 
-### 2.1 内容
+### 2.1 Contents
 
-| 文件 | WP | 内容 | 状态 |
+| File | WP | Contents | Status |
 |---|---|---|---|
-| `host/cluster.js` | P0.1 | 修复 `acquire` 本地排队分支引用未定义变量 `entry`（导致 HTTP 500 → Lab `failStart(cluster_unavailable)`） | 完成，有回归测试 |
-| `host/store.js` | P1.2（部分） | 删除 `EVENT_RETENTION` 删除逻辑，事件永久保留；新增仅供崩溃恢复使用的 `deleteEventRecord`（拒绝删除已确认事件） | 完成 |
-| `host/kernel/priority.js` | P3.4 / P5.3 | 优先级类别 `p0..p3, deferred`、元组比较、按来源的公平排序（CFS） | 完成 |
-| `host/kernel/mutations.js` | P1.1 | 变更 reducer、状态迁移表、受保护字段、redo effects | 完成 |
-| `host/kernel/executor.js` | P1.3 | 单一写者 `commit/commitLocked`、basis 陈旧判定、幂等、先写事件后写记录、`recover()` | 完成 |
-| `host/kernel/projection.js` | P1.4 | 内存索引（byId / byStatus / children）、唯一的 `runnable` 口径、一致性检查 | 完成 |
-| `host/kernel/bus.js` | P1.5 | 进程内事件总线（每个订阅者独立有序队列）、`waitForEvents` 长轮询 | 完成 |
-| `host/kernel/trace.js` | P1.6（部分） | 会话 label 规范、`inputDigest`、`TraceRef`、环境 cause（AsyncLocalStorage）、因果链回溯 | 完成；activation 表在 P1.6 后半 |
-| `host/dispatch/types.js` | P3.1 | `ResourceBroker` / `DispatchStrategy` / `DispatchDecision` 契约和校验 | 完成 |
-| `host/dispatch/envelope.js` | P3.1 | 安全包络 `submit()`：校验、防双花、Policy、提交点、启动、失败回滚与退避 | 完成 |
-| `host/dispatch/brokers.js` | P3.2 / P3.3 | `LocalPoolBroker`；`ClusterBroker`（包装现有 coordinator 门面） | 完成；`/v1/verify` 和推送在 P3.7 |
-| `host/dispatch/deterministic-strategy.js` | P3.4 | 默认确定性策略：事件唤醒、单飞、公平排序、逐个申请租约 | 完成 |
-| `host/dispatch/dispatcher.js` | P3.5 | 每项目一个生效策略 + 影子策略 + 超时回退 | 完成 |
-| `host/coordinator/gang-planner.js` | P3.5.2–P3.5.4 | 多机时间线规划：多形状、约束、best-fit、EASY / 保守回填、计划校验 | 完成（纯函数，未接入 coordinator） |
-| `scripts/kernel-selftest.mjs` 等 | — | 内核 15 项、规划器 14 项、派发 7 项测试；`scripts/sim/gang-starvation.mjs` 模拟 | 全部通过 |
-| `package.json` | — | `files` 增加新目录（否则打包会漏掉）；`npm test`、`npm run sim:gang` | 完成 |
+| `host/cluster.js` | P0.1 | Fixes the local-queue branch of `acquire` referencing the undefined variable `entry` (causing HTTP 500 → Lab `failStart(cluster_unavailable)`) | Done, with a regression test |
+| `host/store.js` | P1.2 (partial) | Removes the `EVENT_RETENTION` deletion logic so events are kept forever; adds `deleteEventRecord` used only for crash recovery (refuses to delete confirmed events) | Done |
+| `host/kernel/priority.js` | P3.4 / P5.3 | Priority classes `p0..p3, deferred`, tuple comparison, per-source fair ordering (CFS) | Done |
+| `host/kernel/mutations.js` | P1.1 | Mutation reducers, state transition table, protected fields, redo effects | Done |
+| `host/kernel/executor.js` | P1.3 | Single writer `commit/commitLocked`, basis staleness check, idempotency, write the event before the record, `recover()` | Done |
+| `host/kernel/projection.js` | P1.4 | In-memory indexes (byId / byStatus / children), the single definition of `runnable`, consistency checks | Done |
+| `host/kernel/bus.js` | P1.5 | In-process event bus (an independent ordered queue per subscriber), `waitForEvents` long polling | Done |
+| `host/kernel/trace.js` | P1.6 (partial) | Session label conventions, `inputDigest`, `TraceRef`, ambient cause (AsyncLocalStorage), cause-chain walk-back | Done; the activation table is in the second half of P1.6 |
+| `host/dispatch/types.js` | P3.1 | `ResourceBroker` / `DispatchStrategy` / `DispatchDecision` contracts and validation | Done |
+| `host/dispatch/envelope.js` | P3.1 | Safety envelope `submit()`: validation, double-spend prevention, Policy, commit point, start, failure rollback and backoff | Done |
+| `host/dispatch/brokers.js` | P3.2 / P3.3 | `LocalPoolBroker`; `ClusterBroker` (wraps the existing coordinator facade) | Done; `/v1/verify` and push in P3.7 |
+| `host/dispatch/deterministic-strategy.js` | P3.4 | Default deterministic strategy: event wake-up, single flight, fair ordering, lease requests one at a time | Done |
+| `host/dispatch/dispatcher.js` | P3.5 | One active strategy per project + shadow strategy + timeout fallback | Done |
+| `host/coordinator/gang-planner.js` | P3.5.2–P3.5.4 | Multi-machine timeline planning: multiple shapes, constraints, best-fit, EASY / conservative backfill, plan validation | Done (pure functions, not wired into the coordinator) |
+| `scripts/kernel-selftest.mjs` etc. | — | Kernel 15, planner 14, dispatch 7 tests; `scripts/sim/gang-starvation.mjs` simulation | All passing |
+| `package.json` | — | `files` adds the new directories (otherwise packaging would miss them); `npm test`, `npm run sim:gang` | Done |
 
-### 2.2 尚未做的（本计划其余部分）
+### 2.2 Not yet done (the rest of this plan)
 
-补丁里的新模块**都还没有接入运行路径**，现有行为不变（只有 P0.1 和事件不再删除两处行为变化）。接入工作是 P1.7 起的各 WP。
+None of the new modules in the patch **are wired into the run path yet**, so existing behaviour is unchanged (only P0.1 and events no longer being deleted change behaviour). Wiring is the job of the WPs from P1.7 on.
 
-### 2.3 补丁的测试结果（在 Node 22 上）
+### 2.3 Patch test results (on Node 22)
 
 ```
 15/15 kernel checks passed
 14/14 gang planner checks passed
 7/7 dispatch checks passed
-cluster-fleet-selftest: 7 PASS（含新增回归项：修复前该项返回 500）
-placement-selftest: 全部 PASS
+cluster-fleet-selftest: 7 PASS (incl. the new regression item: it returned 500 before the fix)
+placement-selftest: all PASS
 ```
 
-`scripts/selftest.mjs` 需要 `../metainfer-demo-repo`，在没有这个演示仓库的环境里有 14 项失败；补丁前后失败项完全一致，与本补丁无关。
+`scripts/selftest.mjs` needs `../metainfer-demo-repo`, and has 14 failures in environments without that demo repo; the failures are identical before and after the patch and unrelated to it.
 
-模拟结果（`npm run sim:gang`，2 台 8 卡机器，单卡任务持续到达，第 30 分钟到达一个 2×8 任务）：
+Simulation results (`npm run sim:gang`, 2 machines with 8 GPUs each, single-GPU tasks arriving continuously, one 2×8 task arriving at minute 30):
 
 ```
 greedy       gang never started; utilization 75.5%
@@ -146,167 +146,167 @@ easy         gang started at +66.6 min (bound +68.1); utilization 79.3%
 conservative gang started at +66.6 min (bound +68.1); utilization 79.3%
 ```
 
-这证实了当前 coordinator 的贪心分配会让多机任务**永远**排不上，即使集群利用率只有 75%。
+This confirms that the current coordinator's greedy allocation means multi-machine tasks **never** get scheduled, even with cluster utilization at only 75%.
 
 ---
 
-## 3. 基线代码事实与已知缺陷
+## 3. Baseline code facts and known defects
 
-### 3.1 文件地图（`host/`，共约 12,000 行）
+### 3.1 File map (`host/`, about 12,000 lines in total)
 
-| 文件 | 行数 | 职责 | 重构后的去向 |
+| File | Lines | Responsibility | Where it goes after the refactor |
 |---|---|---|---|
-| `lab-service.js` | 3,967 | 服务门面：项目 CRUD、getState、agentTool、Copilot、dashboard | 变薄：Command → Policy → Executor |
-| `runtime.js` | 2,138 | 节点生命周期：start/finish/fail/cancel/retry/merge、租约续约、lease pump、watchdog | 保留执行职责；写入走 Executor；派发移出 |
-| `cluster.js` | 1,854 | coordinator 服务端 + 客户端门面 + 放置 | 规划逻辑移到 `host/coordinator/`，保留门面 |
-| `orchestrator.js` | 1,434 | cycle、advisor、scheduler、提案校验、建子节点 | advisor → 专家运行时兼容层；scheduler → `LegacyLlmStrategy` |
-| `git-engine.js` | 387 | worktree、提交、tag | 不变 |
-| `models.js` | 353 | 模型路由 | 不变 |
-| `http.js` / `mcp.js` | 343 / 338 | HTTP 路由 / MCP | 改为构造 Command |
-| `remote-run.js` | 336 | 多机远程执行（SSH / 容器） | 增加预准备（P3.5.5） |
-| `auto.js` | 326 | 自动挡轮询与熔断 | 退化为触发规则 + 熔断 |
-| `snapshot.js` | 203 | advisor 快照 | 被导航 API 取代，保留给兼容层 |
-| `placement.js` | 318 | 自然语言放置策略 | 不变 |
-| `store.js` | 246 | storageDomain 门面 | 新表、写保护 |
-| `gc.js` | 172 | 终止后 GC 角色 | 改为 postmortem 专家 |
-| `agent-tool.js` | 134 | 全局 `metainfer_lab` 工具，49 个 action | 按 actor 授权 |
-| `reconcile.js` | 84 | 启动时修复 running 节点 | 改走 Executor，增加 claim 清理 |
-| `transcript.js` / `execution-log.js` | 80 / 66 | 会话读取 / Codex 执行日志 | `TraceRef` 统一 |
-| `client.js` | 15,362 | 前端（未压缩源码） | 增量订阅、新视图 |
+| `lab-service.js` | 3,967 | Service facade: project CRUD, getState, agentTool, Copilot, dashboard | Thinner: Command → Policy → Executor |
+| `runtime.js` | 2,138 | Node lifecycle: start/finish/fail/cancel/retry/merge, lease renewal, lease pump, watchdog | Keeps execution duties; writes go through the Executor; dispatch moves out |
+| `cluster.js` | 1,854 | Coordinator server + client facade + placement | Planning logic moves to `host/coordinator/`, the facade stays |
+| `orchestrator.js` | 1,434 | Cycle, advisor, scheduler, proposal validation, creating children | advisor → expert runtime compatibility layer; scheduler → `LegacyLlmStrategy` |
+| `git-engine.js` | 387 | worktree, commits, tags | Unchanged |
+| `models.js` | 353 | Model routing | Unchanged |
+| `http.js` / `mcp.js` | 343 / 338 | HTTP routes / MCP | Changed to build Commands |
+| `remote-run.js` | 336 | Multi-machine remote execution (SSH / containers) | Adds pre-preparation (P3.5.5) |
+| `auto.js` | 326 | Auto-mode polling and circuit breakers | Degrades to trigger rules + circuit breakers |
+| `snapshot.js` | 203 | Advisor snapshot | Replaced by the navigation API, kept for the compatibility layer |
+| `placement.js` | 318 | Natural-language placement policy | Unchanged |
+| `store.js` | 246 | storageDomain facade | New tables, write protection |
+| `gc.js` | 172 | Post-termination GC role | Becomes the postmortem expert |
+| `agent-tool.js` | 134 | Global `metainfer_lab` tool, 49 actions | Authorized per actor |
+| `reconcile.js` | 84 | Fixes running nodes at startup | Goes through the Executor, adds claim cleanup |
+| `transcript.js` / `execution-log.js` | 80 / 66 | Session reads / Codex execution log | Unified by `TraceRef` |
+| `client.js` | 15,362 | Front end (unminified source) | Incremental subscriptions, new views |
 
-### 3.2 已知缺陷（K 编号在后文引用）
+### 3.2 Known defects (K numbers are referenced later)
 
-| # | 位置 | 问题 | 处理 |
+| # | Location | Problem | Handling |
 |---|---|---|---|
-| K1 | `cluster.js` `acquire` 末行 | 本地排队分支引用未定义的 `entry`，抛 ReferenceError → 500 | **补丁已修**（P0.1） |
-| K2 | `store.js` `appendEvent` | 超过 5,000 条删最旧事件，违反"所有事件保留" | **补丁已修**（P1.2） |
-| K3 | `orchestrator.js:313` `persistEvent`、`auto.js:82` `saveEvent`、`gc.js` | 锁外写入，可能与锁内写交错 | P1.7 |
-| K4 | `store.js` `listNodes` | 每次扫描所有项目的节点表，29 处调用，热路径每 1–2 秒调用 | P1.8 |
-| K5 | `lab-service.js:572` `getState` | 返回全量节点；已有 `sinceRevision` 但只做"未变化"短路 | P1.9 |
-| K6 | `agent-tool.js:62` | 在根 ctx 全局注册，所有 preset（含角色）都能用 49 个 action | P2.2 |
-| K7 | `orchestrator.js` advisor 提示第 2 条 "prefer 1"；`mergeAdvisorOutputs` 对整个评审团截断到 `maxProposalsPerPass`；`auto` 在没有新叶子时不规划 | DAG 宽度被压窄，GPU 空闲时也不规划 | P4.6 |
-| K8 | `runtime.js:1826` `onSessionEvent` | 只处理 `turn/end`，不更新 `lastActivityAt`，无法判断停滞 | P4.5 |
-| K9 | `orchestrator.js:358` `runRole` | run 记录复制 `inputSnapshot`（最大约 205 KB），却没有渲染后的 prompt；金丝雀分流导致同一快照不一定对应同一 prompt | P4.2 |
-| K10 | `execution-log.js` | Codex 执行轨迹游离在 DSH 会话之外 | P4.9 |
-| K11 | `cluster.js` `dispatchQueue` | 贪心：队首多机任务放不下就跳过，后面的小任务拿走空卡，多机任务被饿死；没有时间维度 | P3.5 |
-| K12 | `runtime.js` 续约 `ttlMs = timebox + 120s` | 每次心跳把 `expiresAt` 往后推，coordinator 不知道任务的硬结束时间 | P3.7 |
-| K13 | `runtime.js:1887` `pumpLeases` | 授予靠 2 秒轮询发现，多机租约空占更久 | P3.7 |
-| K14 | `cluster.js:510` `persist` | 每次把整个 coordinator 状态写成一个 JSON | P3.5.1 |
-| K15 | `presets.patch.yml` GC preset | 提到不存在的工具 `lab_cleanup` | P4.7 |
-| K16 | `snapshot.js` `reportSummary` | 死代码 | P4.6 删除 |
-| K17 | `orchestrator.js:613` `createChild` | 封存父节点时 `createdBy: 'advisor'`，不记录 lens / 专家 | P4.6 |
-| K18 | `orchestrator.js:794` `applySchedulerOutput` | 串行 `runtime.start` 最多 20 个 | P3.6 |
+| K1 | Last line of `cluster.js` `acquire` | The local-queue branch references the undefined `entry`, throwing ReferenceError → 500 | **Fixed by the patch** (P0.1) |
+| K2 | `store.js` `appendEvent` | Deletes the oldest events beyond 5,000, violating "keep all events" | **Fixed by the patch** (P1.2) |
+| K3 | `orchestrator.js:313` `persistEvent`, `auto.js:82` `saveEvent`, `gc.js` | Writes outside the lock, which may interleave with writes inside the lock | P1.7 |
+| K4 | `store.js` `listNodes` | Scans every project's node table each time; 29 call sites, hot paths call it every 1–2 seconds | P1.8 |
+| K5 | `lab-service.js:572` `getState` | Returns all nodes; already has `sinceRevision` but only uses it for the "unchanged" short-circuit | P1.9 |
+| K6 | `agent-tool.js:62` | Registered globally on the root ctx, so every preset (incl. roles) can use all 49 actions | P2.2 |
+| K7 | Rule 2 of the `orchestrator.js` advisor prompt "prefer 1"; `mergeAdvisorOutputs` truncates the whole review panel to `maxProposalsPerPass`; `auto` doesn't plan when there are no new leaves | The DAG width is squeezed, and nothing is planned even when GPUs are idle | P4.6 |
+| K8 | `runtime.js:1826` `onSessionEvent` | Only handles `turn/end`, doesn't update `lastActivityAt`, so stalls can't be detected | P4.5 |
+| K9 | `orchestrator.js:358` `runRole` | The run record copies `inputSnapshot` (up to about 205 KB) but lacks the rendered prompt; canary splitting means the same snapshot doesn't necessarily map to the same prompt | P4.2 |
+| K10 | `execution-log.js` | Codex execution trajectories live outside DSH sessions | P4.9 |
+| K11 | `cluster.js` `dispatchQueue` | Greedy: when the head-of-queue multi-machine task doesn't fit it's skipped, later small tasks take the free GPUs, and multi-machine tasks starve; no time dimension | P3.5 |
+| K12 | `runtime.js` renewal `ttlMs = timebox + 120s` | Each heartbeat pushes `expiresAt` later, so the coordinator doesn't know the task's hard end time | P3.7 |
+| K13 | `runtime.js:1887` `pumpLeases` | Grants are discovered by 2-second polling, so multi-machine leases sit idle longer | P3.7 |
+| K14 | `cluster.js:510` `persist` | Writes the whole coordinator state as one JSON every time | P3.5.1 |
+| K15 | GC preset in `presets.patch.yml` | Mentions the nonexistent tool `lab_cleanup` | P4.7 |
+| K16 | `snapshot.js` `reportSummary` | Dead code | Deleted in P4.6 |
+| K17 | `orchestrator.js:613` `createChild` | When sealing the parent writes `createdBy: 'advisor'`, recording no lens / expert | P4.6 |
+| K18 | `orchestrator.js:794` `applySchedulerOutput` | Serial `runtime.start` of at most 20 | P3.6 |
 
 ---
 
-## 4. 全局约束（不可违背）
+## 4. Global constraints (inviolable)
 
-| # | 约束 | 怎么检查 |
+| # | Constraint | How to check |
 |---|---|---|
-| G1 | **单一写者**：所有 Lab 状态（项目、节点、意图、专家、笔记本……）只能通过 `executor.commit` 修改 | P1.7 结束后开启 `kernel.strictWrites`，store 写方法在 Executor 之外调用即抛错；模拟器和测试中始终开启 |
-| G2 | **事件永不删除**：事件日志是审计记录，也是 redo 日志；冷数据只能归档，不能删除 | 不变式 I3；只有 `recover()` 可以删除**从未确认**的事件 |
-| G3 | **完整输入输出只存 DSH 会话**：插件只存 id、摘要（`inputDigest`）和结构化结果，不复制 prompt 或对话 | 代码审查；activation 表无大文本字段（单条 < 4 KB） |
-| G4 | **专家只提议**：专家能调用的写工具只有 `submit_intent`、`update_notebook`、`claim` | Policy 能力表；P2 测试 |
-| G5 | **Dispatcher 是接口，安全包络不可插拔**：任何策略只能经 `submit()` 改状态；GPU 只认 broker 签发且 `verify` 通过的租约 | P3 测试；不变式 I4、I11 |
-| G6 | **GPU 只由 coordinator 签发**；签发前 agent 可以争论顺序和时间，但不能指定具体设备 | P7 规则校验器 |
-| G7 | **多机任务全有或全无**：从不部分签发；默认不允许"先占一部分再等其余" | 不变式 I7；规划器 `validatePlan` |
-| G8 | **确定性组件不含 LLM**：Executor、Projection、Bus、Trigger Engine、安全包络、coordinator 规划器 | 代码审查 |
-| G9 | **每个决定可解释**：确定性组件的每个决定写一条带理由的事件；LLM 的每个决定可回溯到 DSH 会话 | `trace_explain` 覆盖测试（P4.10） |
-| G10 | **事件名向后兼容**：现有事件类型（`node/started` 等，见 §13.1）保持名字和 `data` 字段不变，UI 和回放依赖它们 | 遗留对等场景 S14 |
-| G11 | **派生数据不持久化**：Projection、队列、排序都是派生视图，不写回存储（B3） | 代码审查 |
-| G12 | **超时有确定性兜底**：任何等待 LLM 的环节（专家、agent 策略、争论轮次）都有 deadline 和确定性默认行为 | 模拟场景 S7、S12 |
-| G13 | **可回滚**：每个阶段通过开关切换，关闭开关即回到旧路径，直到 §12 规定的移除点 | §12 |
+| G1 | **Single writer**: all Lab state (projects, nodes, intents, experts, notebooks…) can only be changed through `executor.commit` | After P1.7, turn on `kernel.strictWrites`, so store write methods throw when called outside the Executor; always on in the simulator and tests |
+| G2 | **Events are never deleted**: the event log is the audit record and the redo log; cold data can only be archived, never deleted | Invariant I3; only `recover()` may delete events that were **never confirmed** |
+| G3 | **Full input/output is stored only in DSH sessions**: the plugin stores only ids, digests (`inputDigest`) and structured results, never copying prompts or conversations | Code review; the activation table has no large text fields (each row < 4 KB) |
+| G4 | **Experts only propose**: the only write tools experts can call are `submit_intent`, `update_notebook`, `claim` | Policy capability table; P2 tests |
+| G5 | **The Dispatcher is an interface, the safety envelope is not pluggable**: any strategy can only change state via `submit()`; GPUs only count leases issued by a broker that pass `verify` | P3 tests; invariants I4, I11 |
+| G6 | **GPUs are issued only by the coordinator**; before issuance agents may argue about order and timing but cannot specify concrete devices | P7 rule validator |
+| G7 | **Multi-machine tasks are all-or-nothing**: never issued partially; "take some first and wait for the rest" is not allowed by default | Invariant I7; planner `validatePlan` |
+| G8 | **Deterministic components contain no LLM**: Executor, Projection, Bus, Trigger Engine, safety envelope, coordinator planner | Code review |
+| G9 | **Every decision is explainable**: each decision of a deterministic component writes an event with a reason; each LLM decision can be traced back to a DSH session | `trace_explain` coverage tests (P4.10) |
+| G10 | **Event names stay backward compatible**: existing event types (`node/started` etc., see §13.1) keep their names and `data` fields unchanged, since the UI and replay depend on them | Legacy parity scenario S14 |
+| G11 | **Derived data is not persisted**: Projection, queues and orderings are all derived views, never written back to storage (B3) | Code review |
+| G12 | **Timeouts have deterministic fallbacks**: every step that waits on an LLM (experts, agent strategies, argument rounds) has a deadline and deterministic default behaviour | Simulation scenarios S7, S12 |
+| G13 | **Reversible**: each phase is switched by a flag, and turning the flag off returns to the old path, until the removal point set in §12 | §12 |
 
 ---
 
-## 5. 决定清单
+## 5. Decision list
 
-"已定"由负责人在讨论中确认；"默认"是本计划的推荐，执行者按默认做，负责人可以推翻；"需确认"必须在对应 WP 开工前问。
+"Decided" was confirmed by the owner in discussion; "default" is this plan's recommendation, which the executor follows and the owner may overturn; "to confirm" must be asked before the corresponding WP starts.
 
-| # | 决定 | 状态 | 影响的 WP |
+| # | Decision | Status | Affected WPs |
 |---|---|---|---|
-| D1 | 事件全量保留 | 已定 | P1.2 |
-| D2 | 专家输入输出轨迹复用 DSH 会话系统 | 已定 | P1.6、P4 |
-| D3 | Dispatcher 是可插拔接口，将来可以是跨机器争论的 LLM agent | 已定 | P3、P7 |
-| D4 | GPU 只由 coordinator 签发，签发前可由 agent 争论 | 已定 | P3.7、P7 |
-| D5 | 支持跨多台机器的任务，所有机器同时空闲才能运行，由中心统一管理 | 已定 | P3.5 |
-| D6 | 专家形态：**无状态激活 + 外置笔记本 + 事件游标**，不用驻留会话（回答 B16 / C3） | 默认 | P4 |
-| D7 | 组织方式：**作用域分区 + 升级路由**，不做固定三级层级（回答 B11 / B12 / C4） | 默认 | P5 |
-| D8 | 允许 storageDomain 升级到 `DOMAIN_VERSION = 2`（新增表） | 默认；具体迁移方式取决于 spike S4 | P1.10 |
-| D9 | 模拟器是每个阶段的强制验收门 | 默认 | 全部 |
-| D10 | 争论轮次默认 `consensus` 模式；`mediated` 以后加 | 默认 | P7 |
-| D11 | 引入优先级额度（按速率补充的项目级额度） | 默认 | P7.4 |
-| D12 | walltime（= 节点 timebox）作为硬上限写入租约 `hardEndAt`，续约不能推后 | 默认 | P3.7 |
-| D13 | 多机任务默认"排空式凑齐"；"显式占卡"必须由任务声明或协议同意 | 默认 | P3.5.7 |
-| D14 | 抢占放在 P3.5 最后一步，第一版先做预留 + 回填 | 默认 | P3.5.9 |
-| D15 | DSH 会话的保留策略：如果 DSH 会清理旧会话，需要能标记永久保留或在清理前归档 | **需确认**（spike S3） | P0.6、P4 |
-| D16 | `report.summary` 不在源头截断，新增 `headline`（≤ 300 字符）用于索引（反对 B26） | 默认 | P6.6 |
-| D17 | 跨信任域的 peer broker 协议参考 A2A；Lab 内部始终用租约结算 | 默认 | P7.6 |
-| D18 | 第一版 `contest.mode = off`，先上线 P3.5 的确定性预留，再开争论 | 默认 | P7 |
+| D1 | Keep all events | Decided | P1.2 |
+| D2 | Expert input/output trajectories reuse the DSH session system | Decided | P1.6, P4 |
+| D3 | The Dispatcher is a pluggable interface, possibly a cross-machine arguing LLM agent in future | Decided | P3, P7 |
+| D4 | GPUs are issued only by the coordinator, and agents may argue before issuance | Decided | P3.7, P7 |
+| D5 | Support tasks across multiple machines, runnable only when all machines are free at once, managed centrally | Decided | P3.5 |
+| D6 | Expert form: **stateless activation + external notebook + event cursor**, no resident sessions (answers B16 / C3) | Default | P4 |
+| D7 | Organization: **scope partitioning + escalation routing**, no fixed three-level hierarchy (answers B11 / B12 / C4) | Default | P5 |
+| D8 | Allow storageDomain to upgrade to `DOMAIN_VERSION = 2` (new tables) | Default; the concrete migration depends on spike S4 | P1.10 |
+| D9 | The simulator is a mandatory acceptance gate for every phase | Default | All |
+| D10 | Argument rounds default to `consensus` mode; `mediated` added later | Default | P7 |
+| D11 | Introduce priority credits (project-level credits replenished at a rate) | Default | P7.4 |
+| D12 | walltime (= node timebox) is written into the lease as a hard cap `hardEndAt`, which renewal cannot push later | Default | P3.7 |
+| D13 | Multi-machine tasks default to "drain to assemble"; "explicitly holding GPUs" must be declared by the task or agreed by protocol | Default | P3.5.7 |
+| D14 | Preemption is the last step of P3.5; the first version does reservation + backfill | Default | P3.5.9 |
+| D15 | DSH session retention policy: if DSH cleans up old sessions, we need to be able to mark them as kept forever or archive them before cleanup | **To confirm** (spike S3) | P0.6, P4 |
+| D16 | `report.summary` is not truncated at the source; add a `headline` (≤ 300 chars) for indexing (against B26) | Default | P6.6 |
+| D17 | The peer broker protocol across trust domains takes A2A as a reference; inside the Lab, settlement always uses leases | Default | P7.6 |
+| D18 | First version `contest.mode = off`; ship P3.5's deterministic reservation first, then turn on arguing | Default | P7 |
 
 ---
 
-## 6. 目标架构与代码布局
+## 6. Target architecture and code layout
 
-### 6.1 架构图
+### 6.1 Architecture diagram
 
 ```
-┌──────────────────────── 接入面（变薄）─────────────────────────────────┐
-│ HTTP routes · MCP(read / control) · metainfer_lab 工具 · UI 增量订阅      │
+┌──────────────────────── Access surface (thinner) ──────────────────────┐
+│ HTTP routes · MCP(read / control) · metainfer_lab tool · UI incremental subscriptions │
 │   → Command{actor, action, target, payload, idempotencyKey, basis}       │
 └────────────────────────────────┬────────────────────────────────────────┘
                                  ▼
-┌──────────────────────── 确定性内核（无 LLM）─────────────────────────────┐
-│ Policy      authorize(actor, action, target)；能力表 + 不可逆等级          │
-│ Executor    唯一写者 commit()；basis 陈旧判定；幂等；先事件后记录；recover │
-│ Projection  内存索引 byStatus/children/runnable/tags/LSH/claims；可重建    │
-│ EventBus    提交后发布；订阅者独立队列；长轮询                              │
-│ IntentLog   意图流水线：Policy → 陈旧 → Verifier → 冲突矩阵 → commit      │
-│ Verifier    claim 谓词校验；按不可逆等级要求证据                          │
-│ Trace       activation 记录；causeId 因果链；trace_explain                │
+┌──────────────────────── Deterministic kernel (no LLM) ──────────────────┐
+│ Policy      authorize(actor, action, target); capability table + irreversibility levels │
+│ Executor    single writer commit(); basis staleness check; idempotency; event before record; recover │
+│ Projection  in-memory indexes byStatus/children/runnable/tags/LSH/claims; rebuildable │
+│ EventBus    publish after commit; independent queue per subscriber; long polling │
+│ IntentLog   intent pipeline: Policy → staleness → Verifier → conflict matrix → commit │
+│ Verifier    claim predicate checks; evidence required by irreversibility level │
+│ Trace       activation records; causeId cause chain; trace_explain             │
 └──────┬───────────────────┬──────────────────────────┬───────────────────┘
        ▼                   ▼                          ▼
   Dispatcher          Trigger Engine              Expert Runtime
-  (接口+安全包络)      哨兵规则 → 唤醒票据          注册表/生命周期/预算
-  策略：确定性 /        低水位、停滞、覆盖、          无状态激活 + 笔记本 + 游标
-  LegacyLLM / agent    重复候选、预测误差、          作用域工具（dag_* / submit_intent）
-  broker：本地池 /      升级码                            │
-  集群 / peer                          ┌──────────────────┼──────────────────┐
+  (interface + safety envelope)   sentinel rules → wake tickets   registry/lifecycle/budget
+  strategy: deterministic /   low water, stall, coverage,   stateless activation + notebook + cursor
+  LegacyLLM / agent    duplicate candidates, prediction error,   scoped tools (dag_* / submit_intent)
+  broker: local pool /   escalation codes                    │
+  cluster / peer                          ┌──────────────────┼──────────────────┐
        │                               ▼                  ▼                  ▼
-       ▼                         Explorer（按分区）    Curator（单例）   Arbiter（例外）
-  Coordinator（中心资源管理器）   Lead（可选，按分区组） Postmortem（原 GC）
-  准入 → 定序（可争论）→ 规划（时间线：预留 + 回填）→ 原子签发 → 推送
+       ▼                         Explorer (per partition)    Curator (singleton)   Arbiter (exceptions)
+  Coordinator (central resource manager)   Lead (optional, per partition group) Postmortem (formerly GC)
+  admission → ordering (arguable) → planning (timeline: reservation + backfill) → atomic issuance → push
        │
        ▼
-  Runtime（worker / anchor / git / remote-run）：执行不变，写入走 Executor
+  Runtime (worker / anchor / git / remote-run): execution unchanged, writes go through the Executor
 ```
 
-### 6.2 从图上消失的东西
+### 6.2 What disappears from the picture
 
-- **scheduler LLM**：排序和占槽归 Dispatcher；取舍归专家意图（`set_priority`、`defer`）；跨分区资源分配归 Policy 配额加可选的 lead 专家。旧行为保留为 `LegacyLlmStrategy`（兼容开关）。
-- **cycle 作为主驱动**：保留为一条 `interval` 触发规则，兼容旧项目。
-- **轮询**：auto 2 秒、lease pump 2 秒改为事件驱动；保留慢速安全定时器（15 秒）兜底。
+- **The scheduler LLM**: ordering and slot-taking belong to the Dispatcher; trade-offs belong to expert intents (`set_priority`, `defer`); cross-partition resource allocation belongs to Policy quotas plus an optional lead expert. The old behaviour is kept as `LegacyLlmStrategy` (compatibility switch).
+- **The cycle as the main driver**: kept as one `interval` trigger rule, for compatibility with old projects.
+- **Polling**: auto's 2 seconds and the lease pump's 2 seconds become event-driven; a slow safety timer (15 seconds) is kept as a fallback.
 
-### 6.3 代码布局
+### 6.3 Code layout
 
 ```
 host/
-  kernel/            # 确定性内核（补丁已建：priority, mutations, executor, projection, bus, trace）
+  kernel/            # deterministic kernel (built by the patch: priority, mutations, executor, projection, bus, trace)
     policy.js        # P2.2
     commands.js      # P2.1
     intents.js       # P5.1
-    conflicts.js     # P5.2 冲突矩阵
+    conflicts.js     # P5.2 conflict matrix
     verifier.js      # P6.1
     triggers.js      # P4.5
-    eventlog.js      # P1.2 冷段归档与读取
+    eventlog.js      # P1.2 cold-segment archiving and reading
     write-guard.js   # P1.7 strictWrites
-  dispatch/          # 补丁已建：types, envelope, brokers, deterministic-strategy, dispatcher
+  dispatch/          # built by the patch: types, envelope, brokers, deterministic-strategy, dispatcher
     legacy-llm-strategy.js   # P3.6
     agent-strategy-base.js   # P7.3
     peer-broker.js           # P7.6
-  coordinator/       # 补丁已建：gang-planner
-    state.js         # P3.5.1 状态 + 日志式持久化
-    server.js        # P3.5.1 从 cluster.js 拆出的 HTTP 服务端
+  coordinator/       # built by the patch: gang-planner
+    state.js         # P3.5.1 state + log-style persistence
+    server.js        # P3.5.1 HTTP server split out of cluster.js
     reservations.js  # P3.5.4
     rounds.js        # P7.1
     credits.js       # P7.4
@@ -316,70 +316,70 @@ host/
     nav-tools.js     # P4.3
     notebook.js      # P4.4
     partitioner.js   # P5.5
-    curator.js       # P5.6（描述符 + 候选生成）
+    curator.js       # P5.6 (descriptor + candidate generation)
     similarity.js    # P5.4 MinHash/LSH
-    builtin.js       # 内置专家描述符
+    builtin.js       # built-in expert descriptors
 scripts/
-  lib/memory-domain.mjs      # 补丁已建
-  lib/fake-dsh.mjs           # P0.2 假 agents/subagents/sessionQuery/sessions
-  sim/                       # P0.3 模拟器；补丁已建 gang-starvation.mjs
+  lib/memory-domain.mjs      # built by the patch
+  lib/fake-dsh.mjs           # P0.2 fake agents/subagents/sessionQuery/sessions
+  sim/                       # P0.3 simulator; the patch built gang-starvation.mjs
 docs/
-  07-async-refactor-plan.md  # 本文
-  refactor/PROGRESS.md       # 进度
-  refactor/spikes.md         # spike 结论
-  refactor/baseline.json     # 基线指标
+  07-async-refactor-plan.md  # this doc
+  refactor/PROGRESS.md       # progress
+  refactor/spikes.md         # spike conclusions
+  refactor/baseline.json     # baseline metrics
 ```
 
 ---
 
-## 7. 核心契约
+## 7. Core contracts
 
-契约先于实现。补丁中已实现的契约以代码为准，这里列出全貌。
+Contracts come before implementation. Contracts already implemented in the patch follow the code; the full picture is listed here.
 
-### 7.1 Actor 与 Command
+### 7.1 Actor and Command
 
 ```ts
 type ActorKind = 'human' | 'expert' | 'dispatcher' | 'mcp' | 'system' | 'legacy';
-type Actor = { kind: ActorKind; id: string };     // 例：{kind:'expert', id:'exp-explorer-3'}
+type Actor = { kind: ActorKind; id: string };     // e.g. {kind:'expert', id:'exp-explorer-3'}
 
 type Command = {
   actor: Actor;
   action: string;            // 'node.create' | 'node.approve' | 'node.cancel' | 'project.edit' | ...
   target: { projectId: string; nodeId?: string };
   payload: object;
-  idempotencyKey?: string;   // MCP / HTTP 写请求必须带
-  basis?: number;            // 调用方看到的 revision
+  idempotencyKey?: string;   // required on MCP / HTTP write requests
+  basis?: number;            // the revision the caller saw
 };
 ```
 
-`legacy` 是迁移期旧代码路径的 actor（`{kind:'legacy', id:'runtime'}` 等），P4 结束时清零。
+`legacy` is the actor of old code paths during migration (`{kind:'legacy', id:'runtime'}` etc.), cleared to zero by the end of P4.
 
-### 7.2 变更（mutation）目录
+### 7.2 Mutation catalog
 
-已实现（`host/kernel/mutations.js`）：
+Implemented (`host/kernel/mutations.js`):
 
-| op | 说明 | 默认事件 |
+| op | Description | Default event |
 |---|---|---|
-| `node.create` | 新节点；父节点必须存在；规范化 priority | `node/created` |
-| `node.update` | 改非受保护字段（`id/status/rev/priority/claim` 受保护） | `node/edited` |
-| `node.transition` | 状态迁移，按迁移表校验；可选 `from` 前置条件；离开 planned 时消耗 claim | `node/started` / `node/completed` / `node/failed` / `node/cancelled` / `node/planned` |
-| `node.setPriority` | 改 priority；记录 by/at | `node/priority_changed` |
-| `node.claim` | 派发提交点：planned、未被 claim、非 deferred | `dispatch/claimed` |
-| `node.releaseClaim` | 释放 claim（启动失败、回收） | `dispatch/claim_released` |
-| `node.delete` | 只能删 proposed；`system` actor 例外 | `node/deleted` |
-| `project.update` | 改项目非受保护字段 | `project/edited` |
-| `event.record` | 只记录决定、不改状态（`dispatch/decided`、`trigger/fired` 等） | 调用方指定 |
+| `node.create` | New node; the parent must exist; priority normalized | `node/created` |
+| `node.update` | Change unprotected fields (`id/status/rev/priority/claim` are protected) | `node/edited` |
+| `node.transition` | State transition, validated against the transition table; optional `from` precondition; consumes the claim when leaving planned | `node/started` / `node/completed` / `node/failed` / `node/cancelled` / `node/planned` |
+| `node.setPriority` | Change priority; records by/at | `node/priority_changed` |
+| `node.claim` | Dispatch commit point: planned, not claimed, not deferred | `dispatch/claimed` |
+| `node.releaseClaim` | Release a claim (start failure, reclaim) | `dispatch/claim_released` |
+| `node.delete` | Only proposed can be deleted; `system` actor excepted | `node/deleted` |
+| `project.update` | Change unprotected project fields | `project/edited` |
+| `event.record` | Only records a decision without changing state (`dispatch/decided`, `trigger/fired`, etc.) | Specified by the caller |
 
-每个 mutation 都可以用 `eventType` 和 `eventData` 覆盖默认事件，迁移旧代码时用它保持旧事件名（G10）。
+Each mutation can override the default event with `eventType` and `eventData`, which migration of old code uses to keep old event names (G10).
 
-待新增（随 WP）：
+To be added (with the WPs):
 
 | op | WP |
 |---|---|
-| `run.create` / `run.update`（role run 记录，迁移期） | P1.7 |
+| `run.create` / `run.update` (role run records, during migration) | P1.7 |
 | `activation.open` / `activation.close` | P1.6 |
 | `intent.submit` / `intent.resolve` | P5.1 |
-| `claim.acquire` / `claim.release`（审查租约） | P5.1 |
+| `claim.acquire` / `claim.release` (review leases) | P5.1 |
 | `expert.upsert` / `expert.setState` | P4.1 |
 | `notebook.patch` | P4.4 |
 | `ledger.upsert` | P6.2 |
@@ -387,36 +387,36 @@ type Command = {
 | `node.archive` / `node.restore` | P5.3 |
 | `wake.enqueue` / `wake.consume` | P4.5 |
 
-状态迁移表（`DEFAULT_TRANSITIONS`，按基线代码归纳，P1.7 迁移时逐条核对并收紧）：
+State transition table (`DEFAULT_TRANSITIONS`, summarized from the baseline code; checked and tightened item by item during the P1.7 migration):
 
 ```
 proposed  → planned, cancelled
 planned   → running, failed, cancelled
 running   → completed, failed, cancelled
-completed → running（叶子追问）, planned（prepareNewAttempt）
+completed → running (follow-up on a leaf), planned (prepareNewAttempt)
 failed    → planned, running
 cancelled → planned
 ```
 
-### 7.3 事件信封
+### 7.3 Event envelope
 
 ```jsonc
 {
   "seq": 4412, "projectId": "prj-a", "at": 1762690000000, "type": "node/started",
   "nodeId": "n-0412",
   "actor": { "kind": "dispatcher", "id": "deterministic" },
-  "causeId": "evt:prj-a:4409",        // 或 act:<activationId> / intent:<id> / round:<id>
+  "causeId": "evt:prj-a:4409",        // or act:<activationId> / intent:<id> / round:<id>
   "activationId": null,
-  "basis": 4405,                      // 调用方的 basis（可空）
-  "revision": 1290,                   // 本次 commit 的 revision
+  "basis": 4405,                      // the caller's basis (nullable)
+  "revision": 1290,                   // the revision of this commit
   "commit": { "id": "cmt-…", "index": 0, "size": 2 },
-  "data": { … },                      // 与旧事件兼容的业务字段
-  "effects": [ … ],                   // redo 用；node.put / node.merge / node.delete / project.merge
-  "evidence": [ … ]                   // 仅 commit 的第一条事件
+  "data": { … },                      // business fields compatible with old events
+  "effects": [ … ],                   // for redo; node.put / node.merge / node.delete / project.merge
+  "evidence": [ … ]                   // only on the first event of the commit
 }
 ```
 
-`revision` 是项目级计数（每次 commit 加 1，沿用现有 `project.revision`，UI 已依赖它）；`seq` 是事件序号。一次 commit 可以产生多条事件。
+`revision` is a project-level counter (incremented by 1 per commit, reusing the existing `project.revision` the UI already depends on); `seq` is the event sequence number. One commit can produce several events.
 
 ### 7.4 Executor
 
@@ -427,45 +427,45 @@ executor.commit(projectId, {
   | { ok: true; commitId; revision; events; nodeIds; replayed? }
   | { ok: false; code; message; stale?; conflicts?; revision? }
 >
-executor.commitLocked(...)   // 调用方已持有 withProjectLock（迁移期）
-executor.recover(projectId)  // 启动时，在任何写入之前调用
+executor.commitLocked(...)   // the caller already holds withProjectLock (during migration)
+executor.recover(projectId)  // at startup, called before any write
 ```
 
-拒绝码：`invalid_commit`、`invalid_mutation`、`not_found`、`conflict`、`stale`、`illegal_transition`、`protected_field`、`precondition_failed`、`not_runnable`、`already_claimed`、`forbidden`、`unknown_op`。
+Rejection codes: `invalid_commit`, `invalid_mutation`, `not_found`, `conflict`, `stale`, `illegal_transition`, `protected_field`, `precondition_failed`, `not_runnable`, `already_claimed`, `forbidden`, `unknown_op`.
 
-持久化顺序：事件 → 记录 → 项目（`counters.eventSeq` 落盘即确认）。`recover()` 重做已完整写入事件的 commit，丢弃不完整 commit 的事件。
+Persistence order: events → records → project (persisting `counters.eventSeq` confirms the commit). `recover()` redoes commits whose events were fully written and discards events of incomplete commits.
 
-陈旧判定的粒度是**目标节点**：节点 `rev` > `basis` 才算陈旧，其他节点变化不影响。
+Staleness granularity is the **target node**: it's stale only when the node's `rev` > `basis`; changes to other nodes don't matter.
 
 ### 7.5 Projection
 
 ```ts
-projection.load(projectId)                 // 启动时每个项目扫描一次
-projection.applyCommit(projectId, events)  // Executor 调用
+projection.load(projectId)                 // scan each project once at startup
+projection.applyCommit(projectId, events)  // called by the Executor
 projection.getNode / listNodes / listByStatus / countByStatus / children / isLeaf
-projection.runnable(projectId, now)        // 唯一口径：planned && !claim && class≠deferred && !dispatchHold
+projection.runnable(projectId, now)        // the single definition: planned && !claim && class≠deferred && !dispatchHold
 projection.revision(projectId)
-projection.checkConsistency(projectId)     // 模拟器 / 调试开关
+projection.checkConsistency(projectId)     // simulator / debug switch
 ```
 
-P5 增加：`byTag(hypothesis)`、`similarCandidates(nodeId)`（LSH）、`claimsOn(nodeId)`、`pendingIntentsOn(nodeId)`、`scopeOf(nodeId)`、热 / 归档分层。
+P5 adds: `byTag(hypothesis)`, `similarCandidates(nodeId)` (LSH), `claimsOn(nodeId)`, `pendingIntentsOn(nodeId)`, `scopeOf(nodeId)`, hot/archive tiers.
 
 ### 7.6 Trace
 
-- **会话 label**：`mirl/<projectId>/<actorKind>/<actorId>/<activationId>`；身份会话省略最后一段。
-- **会话树**：
+- **Session label**: `mirl/<projectId>/<actorKind>/<actorId>/<activationId>`; identity sessions omit the last segment.
+- **Session tree**:
 
   ```
-  project controller（lab-controller，空壳）
-   ├─ expert:<expertId>            身份会话（空壳），其下挂 subagent/catalog
-   │    ├─ act-0001                一次激活 = 一个子会话
+  project controller (lab-controller, empty shell)
+   ├─ expert:<expertId>            identity session (empty shell), with subagent/catalog under it
+   │    ├─ act-0001                one activation = one child session
    │    └─ act-0002
-   ├─ dispatcher:<strategyId>      agent 型派发策略的身份会话
-   │    └─ act-…                   每次决策或争论 = 一个子会话
-   └─ node anchor → worker attempts（不变）
+   ├─ dispatcher:<strategyId>      identity session of an agent-type dispatch strategy
+   │    └─ act-…                   each decision or argument = one child session
+   └─ node anchor → worker attempts (unchanged)
   ```
 
-- **Activation 记录**（表 `activations`，P1.6）：
+- **Activation records** (table `activations`, P1.6):
 
   ```jsonc
   { "id": "act-…", "projectId", "actor": {"kind":"expert","id":"exp-explorer-3"},
@@ -476,10 +476,10 @@ P5 增加：`byTag(hypothesis)`、`similarCandidates(nodeId)`（LSH）、`claims
     "error": null, "startedAt", "finishedAt" }
   ```
 
-- **TraceRef**：`{kind:'dsh-session', sessionId, toolCallId?} | {kind:'execution-log', path}`。
-- **因果链**：`触发事件 → 唤醒票据 → activation(sessionId) → intent(toolCallId) → commit 事件 → dispatch 决定 → node/started → worker 会话`。`trace_explain(nodeId | intentId | eventSeq)` 沿 `causeId` 回溯，遇到 `act:` / `intent:` / `round:` 时查对应表。
+- **TraceRef**: `{kind:'dsh-session', sessionId, toolCallId?} | {kind:'execution-log', path}`.
+- **Cause chain**: `trigger event → wake ticket → activation(sessionId) → intent(toolCallId) → commit event → dispatch decision → node/started → worker session`. `trace_explain(nodeId | intentId | eventSeq)` walks back along `causeId`, looking up the corresponding table at `act:` / `intent:` / `round:`.
 
-### 7.7 意图（P5）
+### 7.7 Intents (P5)
 
 ```jsonc
 Intent {
@@ -496,7 +496,7 @@ Intent {
 }
 ```
 
-### 7.8 专家描述符、笔记本、唤醒票据（P4）
+### 7.8 Expert descriptors, notebooks, wake tickets (P4)
 
 ```jsonc
 ExpertDescriptor {
@@ -512,8 +512,8 @@ ExpertDescriptor {
 
 Notebook {
   "expertId", "rev", "lastSeenSeq",
-  "entries": [ {"id", "kind": "hypothesis|todo|conclusion|watch", "text": "≤500 字符",
-                "evidence": [{"nodeId", "field"}], "updatedAt"} ]      // 最多 50 条、16 KB
+  "entries": [ {"id", "kind": "hypothesis|todo|conclusion|watch", "text": "≤500 chars",
+                "evidence": [{"nodeId", "field"}], "updatedAt"} ]      // at most 50 entries, 16 KB
 }
 
 WakeTicket {
@@ -522,24 +522,24 @@ WakeTicket {
 }
 ```
 
-### 7.9 导航工具（专家作用域工具，P4.3）
+### 7.9 Navigation tools (expert-scoped tools, P4.3)
 
-所有返回值都带 `revision`；超出预算时带 `_truncated: {shown, total, next}`（B25）。
+All return values carry `revision`; over budget they carry `_truncated: {shown, total, next}` (B25).
 
-| 工具 | 输入 | 输出 |
+| Tool | Input | Output |
 |---|---|---|
-| `dag_map` | `{scope?, depth?, statuses?, limit?}` | 分支树摘要：每个节点一行 `{id, status, headline, outcome, priority.class, children, pending[], claims[]}` |
-| `dag_walk` | `{nodeId, direction: up|down|siblings, depth}` | 一次取回整条链（Q9） |
-| `dag_get` | `{nodeId, fields?}` | 节点详情：prompt、report、metrics、attempts、git 信息、资源等待/预留 |
-| `dag_diff` | `{sinceSeq}` | 游标之后与本作用域相关的事件摘要；游标落在快照之前时返回 `gap:true` 和快照指针 |
-| `dag_query` | `{tag?, hypothesis?, status?, metric?, text?, limit}` | 索引查询（tag、LSH 近邻、状态、指标阈值） |
-| `trace_explain` | `{nodeId|intentId|eventSeq}` | 因果链 |
-| `resource_status` | `{nodeId?}` | 资源侧事实：排队位置、预留开始时间、阻塞原因 |
-| `submit_intent` | `Intent` 的提交字段 | `{intentId, status:'pending'}`（异步处理） |
+| `dag_map` | `{scope?, depth?, statuses?, limit?}` | Branch tree summary: one row per node `{id, status, headline, outcome, priority.class, children, pending[], claims[]}` |
+| `dag_walk` | `{nodeId, direction: up|down|siblings, depth}` | Fetches a whole chain at once (Q9) |
+| `dag_get` | `{nodeId, fields?}` | Node details: prompt, report, metrics, attempts, git info, resource wait/reservation |
+| `dag_diff` | `{sinceSeq}` | Summary of events relevant to this scope after the cursor; when the cursor falls before the snapshot, returns `gap:true` and a snapshot pointer |
+| `dag_query` | `{tag?, hypothesis?, status?, metric?, text?, limit}` | Index queries (tag, LSH neighbours, status, metric thresholds) |
+| `trace_explain` | `{nodeId|intentId|eventSeq}` | Cause chain |
+| `resource_status` | `{nodeId?}` | Resource-side facts: queue position, reservation start time, blocking reason |
+| `submit_intent` | Submission fields of `Intent` | `{intentId, status:'pending'}` (processed asynchronously) |
 | `update_notebook` | `{ops:[add|update|remove]}` | `{rev}` |
-| `claim` | `{nodeId, intent:'review'|'propose', ttlMs}` | `{claimId}` 或冲突信息 |
+| `claim` | `{nodeId, intent:'review'|'propose', ttlMs}` | `{claimId}` or conflict info |
 
-### 7.10 Dispatcher（补丁已实现，`host/dispatch/types.js`）
+### 7.10 Dispatcher (implemented by the patch, `host/dispatch/types.js`)
 
 ```ts
 interface ResourceBroker {
@@ -547,9 +547,9 @@ interface ResourceBroker {
   acquire(req: LeaseRequest): Promise<AcquireResult>;
   renew(leaseId): Promise<{status:'renewed', lease} | {status:'lost'}>;
   release(leaseId): Promise<void>;
-  verify(lease, {projectId, nodeId}): Promise<boolean>;   // 内核结算前必须调用
-  preview?(req): Promise<AcquireResult>;       // 影子策略的试算
-  watch?(onChange): Unsubscribe;               // 容量变化 / 授予推送
+  verify(lease, {projectId, nodeId}): Promise<boolean>;   // must be called before kernel settlement
+  preview?(req): Promise<AcquireResult>;       // trial computation for shadow strategies
+  watch?(onChange): Unsubscribe;               // capacity change / grant push
 }
 type AcquireResult =
   | {status:'granted', lease: LeaseGrant}
@@ -572,11 +572,11 @@ type DispatchDecision =
   | {kind:'preempt', victimNodeId, forNodeId, basis, reason};
 ```
 
-安全包络 `submit()` 对 `start` 依次检查：格式 → 节点可运行且未陈旧 → 本进程内租约未用过（防双花）→ `broker.verify`（租约真实、未过期、签给这个节点）→ Policy → commit `node.claim`（提交点）→ `launcher.start` → 失败则释放租约与 claim、指数退避（30 s 起，最长 30 min）。任何拒绝都释放租约并记录 `dispatch/rejected`。
+The safety envelope `submit()` checks `start` in order: format → node runnable and not stale → lease not already used in this process (double-spend prevention) → `broker.verify` (lease real, unexpired, issued to this node) → Policy → commit `node.claim` (commit point) → `launcher.start` → on failure release the lease and claim, with exponential backoff (starting at 30 s, up to 30 min). Any rejection releases the lease and records `dispatch/rejected`.
 
-Dispatcher 宿主：每项目一个生效策略；可选影子策略（只记录 `dispatch/shadow_decided`，broker 换成只读 `preview`）；生效策略在"有可运行节点"的情况下超过 `fallbackAfterMs` 没有成功决定，就切换到回退策略并记录 `dispatch/fallback`。
+Dispatcher host: one active strategy per project; optional shadow strategy (only records `dispatch/shadow_decided`, with the broker swapped for read-only `preview`); if the active strategy makes no successful decision for longer than `fallbackAfterMs` while "there are runnable nodes", switch to the fallback strategy and record `dispatch/fallback`.
 
-### 7.11 多机请求与租约（P3.5 / P3.7）
+### 7.11 Multi-machine requests and leases (P3.5 / P3.7)
 
 ```jsonc
 GangRequest {
@@ -584,7 +584,7 @@ GangRequest {
   "shapes": [ {"machines": 2, "gpusPerMachine": 4}, {"machines": 1, "gpusPerMachine": 8} ],
   "constraints": { "machineIds": [], "excludeMachineIds": [], "machineLabels": {"rack": ["a","b"]},
                    "gpuModels": ["h100"], "colocate": "rack" },
-  "walltimeMs": 3600000,          // = 节点 timebox，硬上限
+  "walltimeMs": 3600000,          // = node timebox, hard cap
   "class": "p1", "deadlineAt": null,
   "preemptible": false, "checkpointable": false,
   "holdIdle": { "allowed": false, "maxReservedIdleMs": 0 }
@@ -593,114 +593,114 @@ GangRequest {
 Lease {
   "leaseId", "requestId", "holderId", "projectId", "nodeId",
   "machines": [ {"machineId", "deviceIds": [...]} ], "shapeIndex": 0,
-  "grantedAt", "hardEndAt",        // 新：= grantedAt + walltimeMs，续约不改变
-  "expiresAt",                     // 存活 TTL，续约推后
+  "grantedAt", "hardEndAt",        // new: = grantedAt + walltimeMs, unchanged by renewal
+  "expiresAt",                     // liveness TTL, pushed later by renewal
   "priority", "reservationId": null
 }
 
 Reservation {
   "reservationId", "requestId", "startAt", "machines": [...], "shapeIndex",
-  "createdAt", "slips": 0,          // 被推后的次数（只有机器掉线或显式 extend 才会推后）
+  "createdAt", "slips": 0,          // number of times pushed later (only a machine going offline or an explicit extend pushes it)
   "state": "planned|draining|imminent|issued|cancelled"
 }
 ```
 
-### 7.12 争论轮次（P7）
+### 7.12 Argument rounds (P7)
 
 ```jsonc
 Round {
   "roundId", "openedAt", "deadlineAt", "mode": "consensus|mediated",
   "resources": { "machines": [...], "window": {"from", "to"} },
-  "requests": [ "requestId", … ],          // 受影响的请求
-  "defaultPlan": { … },                    // 确定性规划器的默认结果（截止时采用）
-  "messages": [ … ],                       // 追加写
+  "requests": [ "requestId", … ],          // affected requests
+  "defaultPlan": { … },                    // default result of the deterministic planner (adopted at the deadline)
+  "messages": [ … ],                       // append-only
   "agreement": null | { "order": [...], "notBefore": {...}, "maxDurationMs": {...},
                         "holdIdle": {...}, "shapes": {...}, "credits": {...}, "signatures": [...] },
   "outcome": "agreement|default|invalid", "violations": []
 }
-Message = claim | offer | counter | concede | agree   // 字段见 P7.3
+Message = claim | offer | counter | concede | agree   // fields in P7.3
 ```
 
 ---
 
-## 8. 存储与迁移
+## 8. Storage and migration
 
-### 8.1 表（`DOMAIN_VERSION = 2`）
+### 8.1 Tables (`DOMAIN_VERSION = 2`)
 
-| 表 | key | 说明 |
+| Table | key | Notes |
 |---|---|---|
-| `projects` | `projectId` | 不变；新增 `config.dispatch`、`config.experts`、`config.contest` 等开关 |
-| `nodes` | `${projectId}__${nodeId}` | 新字段见 8.2 |
-| `runs` | `${projectId}__run-…` | 遗留 role run；P4 后只读 |
-| `cycles` | `${projectId}__cyc-…` | 遗留；兼容 cycle 规则仍写 |
-| `events` | `${projectId}__e${seq:08}` | 永久保留；P1.2 冷段归档 |
+| `projects` | `projectId` | Unchanged; adds switches such as `config.dispatch`, `config.experts`, `config.contest` |
+| `nodes` | `${projectId}__${nodeId}` | New fields in 8.2 |
+| `runs` | `${projectId}__run-…` | Legacy role runs; read-only after P4 |
+| `cycles` | `${projectId}__cyc-…` | Legacy; the compatibility cycle rule still writes |
+| `events` | `${projectId}__e${seq:08}` | Kept forever; P1.2 cold-segment archiving |
 | `activations` | `${projectId}__${activationId}` | P1.6 |
 | `intents` | `${projectId}__${intentId}` | P5.1 |
-| `claims` | `${projectId}__${claimId}` | P5.1，带 TTL |
+| `claims` | `${projectId}__${claimId}` | P5.1, with TTL |
 | `experts` | `${projectId}__${expertId}` | P4.1 |
 | `notebooks` | `${projectId}__${expertId}` | P4.4 |
 | `wake_tickets` | `${projectId}__${ticketId}` | P4.5 |
 | `ledger` | `${projectId}__${hypothesisId}` | P6.2 |
 | `disputes` | `${projectId}__${disputeId}` | P6.4 |
-| `snapshots` | `${projectId}__s${revision:010}` | P1.2 投影快照（每 1,000 个 revision） |
-| `idempotency` | `${projectId}__${key}` | P1.3 持久化幂等（保留 7 天，由 GC 规则清理，**这不是事件**） |
+| `snapshots` | `${projectId}__s${revision:010}` | P1.2 projection snapshots (every 1,000 revisions) |
+| `idempotency` | `${projectId}__${key}` | P1.3 persisted idempotency (kept 7 days, cleaned by a GC rule; **these are not events**) |
 
-### 8.2 节点新增字段
+### 8.2 New node fields
 
-| 字段 | 说明 | WP |
+| Field | Description | WP |
 |---|---|---|
-| `rev` | 最后修改它的 revision（补丁已实现） | P1.1 |
+| `rev` | The revision that last modified it (implemented by the patch) | P1.1 |
 | `priority` | `{class, score, by, reason, at}` | P3.8 |
-| `claim` | 派发提交点 | P3.1 |
-| `dispatchHold`、`dispatchFailures` | 派发退避 | P3.1 |
-| `tags` | `{hypothesis, lever, variant}`（B18） | P5.4 |
+| `claim` | Dispatch commit point | P3.1 |
+| `dispatchHold`, `dispatchFailures` | Dispatch backoff | P3.1 |
+| `tags` | `{hypothesis, lever, variant}` (B18) | P5.4 |
 | `expected` | `{metric, direction, magnitude}` | P6.3 |
-| `branchId`、`ownerExpertId` | 分区 | P5.5 |
-| `redundantOf`、`archivedAt` | 清理 | P5.3 |
-| `headline` | ≤ 300 字符 | P6.6 |
-| `needs.shapes`、`placementConstraints` | 多机形状 | P3.5.10 |
+| `branchId`, `ownerExpertId` | Partitioning | P5.5 |
+| `redundantOf`, `archivedAt` | Cleanup | P5.3 |
+| `headline` | ≤ 300 chars | P6.6 |
+| `needs.shapes`, `placementConstraints` | Multi-machine shapes | P3.5.10 |
 | `resourceWait.reservation` | `{reservationId, startAt, reason}` | P3.5.10 |
 
-### 8.3 迁移步骤
+### 8.3 Migration steps
 
-1. **备份**：迁移前把整个 domain 导出为 `~/.dsh/metainfer-research-lab/backup/<timestamp>/domain-v1.jsonl.zst`（每行 `{table, key, value}`）。导出工具写成 `scripts/export-domain.mjs`，同时用于回滚。
-2. **升级方式取决于 spike S4**：
-   - 若 storageDomain 支持就地升级（版本号变化时允许新增表）：直接把 `DOMAIN_SPEC.version` 改为 2，新增表。
-   - 否则：打开新 domain `metainfer_research_lab_v2`，启动时检测 v1 存在而 v2 为空，按表逐条复制（节点补默认字段：`priority = {class: 'p2'}`，人建节点为 `p0`；`rev = project.revision`），复制完成后在 v1 的项目记录上写 `migratedTo: 'v2'`，v1 从此只读。
-3. **事件不改写**：旧事件没有 `actor`/`commit` 字段，读取方必须容忍；`walkCauses` 遇到无 `causeId` 的事件即终止。
+1. **Backup**: before migrating, export the whole domain to `~/.dsh/metainfer-research-lab/backup/<timestamp>/domain-v1.jsonl.zst` (each line `{table, key, value}`). The export tool is written as `scripts/export-domain.mjs`, also used for rollback.
+2. **The upgrade method depends on spike S4**:
+   - If storageDomain supports in-place upgrades (allowing new tables when the version changes): change `DOMAIN_SPEC.version` to 2 and add the tables.
+   - Otherwise: open a new domain `metainfer_research_lab_v2`; at startup detect that v1 exists and v2 is empty, copy table by table and record by record (nodes get default fields: `priority = {class: 'p2'}`, human-created nodes `p0`; `rev = project.revision`), and after copying write `migratedTo: 'v2'` on the v1 project record, with v1 read-only from then on.
+3. **Events are not rewritten**: old events have no `actor`/`commit` fields, and readers must tolerate that; `walkCauses` stops at events without a `causeId`.
 
-### 8.4 事件冷段归档（P1.2 后半）
+### 8.4 Event cold-segment archiving (second half of P1.2)
 
-- 每个项目事件超过 `kernel.hotEvents`（默认 50,000）条时，把最早的整段（10,000 条）写到 `~/.dsh/metainfer-research-lab/eventlog/<projectId>/seg-<from>-<to>.jsonl.zst`，同时写 sha256 校验文件，校验成功后从表中移出。
-- `listEvents(projectId, after, limit)` 透明地从冷段和表中读取。
-- 归档是唯一允许从表中移出已确认事件的路径，且内容必须先完整落到冷段文件。
+- When a project's events exceed `kernel.hotEvents` (default 50,000), write the earliest whole segment (10,000 events) to `~/.dsh/metainfer-research-lab/eventlog/<projectId>/seg-<from>-<to>.jsonl.zst` along with a sha256 checksum file, and move it out of the table after the checksum succeeds.
+- `listEvents(projectId, after, limit)` reads transparently from cold segments and the table.
+- Archiving is the only path allowed to move confirmed events out of the table, and the content must first land completely in the cold segment file.
 
 ---
 
-## 9. 开关（feature flags）
+## 9. Switches (feature flags)
 
-| 开关 | 位置 | 取值 | 默认（阶段完成后） | 引入 |
+| Switch | Location | Values | Default (after the phase completes) | Introduced |
 |---|---|---|---|---|
-| `kernel.strictWrites` | Host 配置 | `off|warn|throw` | `warn`（生产），`throw`（测试/模拟） | P1.7 |
-| `kernel.consistencyCheckEvery` | Host 配置 | 整数（0 关闭） | 0（生产），1（模拟） | P1.4 |
-| `ui.incremental` | Host 配置 | bool | true | P1.9 |
-| `dispatch.strategy` | `project.config` | `deterministic` | `deterministic`（唯一策略，legacy-llm/shadow 已删除） | P3.5 |
-| `dispatch.shadow` | `project.config` | 策略 id 或 null | null | P3.5 |
-| `dispatch.fallback` / `fallbackAfterMs` | `project.config` | 策略 id / 毫秒 | `deterministic` / 120000 | P3.5 |
+| `kernel.strictWrites` | Host config | `off|warn|throw` | `warn` (production), `throw` (tests/simulation) | P1.7 |
+| `kernel.consistencyCheckEvery` | Host config | integer (0 off) | 0 (production), 1 (simulation) | P1.4 |
+| `ui.incremental` | Host config | bool | true | P1.9 |
+| `dispatch.strategy` | `project.config` | `deterministic` | `deterministic` (the only strategy; legacy-llm/shadow deleted) | P3.5 |
+| `dispatch.shadow` | `project.config` | strategy id or null | null | P3.5 |
+| `dispatch.fallback` / `fallbackAfterMs` | `project.config` | strategy id / milliseconds | `deterministic` / 120000 | P3.5 |
 | `cluster.planner.mode` | `cluster.json` | `greedy|easy|conservative` | `easy` | P3.5.4 |
-| `cluster.planner.reserveDepth` | `cluster.json` | 整数 | 1 | P3.5.4 |
+| `cluster.planner.reserveDepth` | `cluster.json` | integer | 1 | P3.5.4 |
 | `cluster.holdIdle.enabled` | `cluster.json` | bool | false | P3.5.7 |
 | `cluster.preemption.enabled` | `cluster.json` | bool | false | P3.5.9 |
-| `experts.mode` | `project.config` | `hierarchy|resident` | `hierarchy`（唯一模式；`legacy-cycle` 已删除，旧项目读取时自动前移） | P4.6 |
+| `experts.mode` | `project.config` | `hierarchy|resident` | `hierarchy` (the only mode; `legacy-cycle` deleted, old projects are moved forward automatically on read) | P4.6 |
 | `experts.curator.enabled` | `project.config` | bool | true | P5.6 |
 | `experts.arbiter.enabled` | `project.config` | bool | true | P5.7 |
 | `contest.mode` | `cluster.json` | `off|shadow|consensus|mediated` | `off` → `shadow` → `consensus` | P7 |
 
 ---
 
-## 10. 阶段与工作包
+## 10. Phases and work packages
 
-依赖关系：
+Dependencies:
 
 ```
 P0 ──► P1 ──┬──► P2 ──┐
@@ -709,796 +709,796 @@ P0 ──► P1 ──┬──► P2 ──┐
             │    └──► P3.5 ──► P7
 ```
 
-- P1 是所有后续阶段的硬前置。
-- P2 与 P3 可以并行。P3.5 只依赖 P3 的 broker 接口，可以与 P2、P4 并行。
-- P4 依赖 P2（作用域工具与能力）和 P3（专家不再负责启动节点）。
-- P7 依赖 P3.5（争论建立在确定性规划器的推演之上）。
+- P1 is a hard prerequisite for all later phases.
+- P2 and P3 can run in parallel. P3.5 only depends on P3's broker interface and can run in parallel with P2, P4.
+- P4 depends on P2 (scoped tools and capabilities) and P3 (experts no longer responsible for starting nodes).
+- P7 depends on P3.5 (argument builds on the deterministic planner's projections).
 
-每个 WP 的格式：**目标 / 文件 / 步骤 / 不变式 / 测试 / 验收**。标 ✅ 的已在补丁中完成，执行者只需复核。
-
----
-
-### P0 · 地基：测试工具、模拟器、spike、热修
-
-#### P0.1 ✅ 修复 coordinator 本地排队崩溃（K1）
-
-- 文件：`host/cluster.js`、`scripts/cluster-fleet-selftest.mjs`。
-- 已完成：`queuePosition(entry.requestId)` → `queuePosition(request.requestId)`；新增回归测试"本地请求在满载机器上排队并返回位置"（修复前返回 500）。
-- 复核：`node scripts/cluster-fleet-selftest.mjs` 全部 PASS。
-
-#### P0.2 假 DSH 运行环境
-
-- 目标：让 runtime / orchestrator / 专家运行时能在没有 DSH 的情况下跑。
-- 文件：新建 `scripts/lib/fake-dsh.mjs`；把 `scripts/selftest.mjs` 里的 `fakeSubprocess` 移进来复用。
-- 步骤：
-  1. 实现 `fakeCtx({clock})`，提供 `storageDomain`（用 `memory-domain.mjs`）、`subprocess`、`agents.create/resume/get`、`subagents.startActivation`、`sessionQuery.readSurface/readSession`、`sessions.get().append`、`tools.register`、`logger`、`on('session/event')`。
-  2. 假会话存储：每个会话保存 `{sessionId, parentId, label, preset, messages[], toolCalls[], usage}`，`readSurface` 返回与真实 DSH 相同形状的行（参考 `host/transcript.js` 的映射）。
-  3. `startActivation` 接受一个"脚本化模型"：按 label 前缀或 preset 找到脚本，脚本根据输入返回 `structured_output` 或一串工具调用。
-- 测试：用 fake ctx 跑通现有 `orchestrator.runCycle` 一次（脚本化 advisor 和 scheduler 输出）。
-- 验收：`scripts/fake-dsh-selftest.mjs` 通过；runCycle 产生的事件类型序列与真实环境一致（与 `docs/refactor/baseline.json` 中记录的一次真实 cycle 对比）。
-
-#### P0.3 模拟器
-
-- 目标：所有阶段的规模与正确性验收。
-- 文件：`scripts/sim/harness.mjs`、`scripts/sim/fake-worker.mjs`、`scripts/sim/fake-expert.mjs`、`scripts/sim/invariants.mjs`、`scripts/sim/scenarios/*.mjs`、`scripts/sim/run.mjs`。
-- 步骤：
-  1. **时钟注入**：`runtime.js`、`auto.js`、`cluster.js`、`orchestrator.js` 中所有 `Date.now()` 和定时器改为通过注入的 `clock` 与 `timers`（默认真实实现）。这是零行为变化的重构，单独一个提交。
-  2. **虚拟时钟**：离散事件调度器（参考 `scripts/sim/gang-starvation.mjs` 的写法），支持 `advance(ms)` 和"运行到下一个事件"。
-  3. **假 worker**：节点启动后按分布（耗时、成功率、metrics）在虚拟时间里完成，通过 runtime 的正常完成路径写报告。
-  4. **假专家**：脚本化策略（随机提案 + 可配置重复率 + 可配置延迟），或者低成本模型（可选，默认关闭）。
-  5. **不变式检查器**：每次 commit 后运行 §11.3 的不变式；失败时输出最小复现（种子 + 事件前缀）。
-  6. **报告**：JSON，包含不变式结果和指标（§13.2）。
-  7. 场景见 §11.2；P0 阶段实现 S1、S2、S5、S6、S9（S9 已有）。
-- 验收：`node scripts/sim/run.mjs --scenario all --seed 1..5` 在基线代码上跑完，记录基线指标到 `docs/refactor/baseline.json`。基线上允许不变式失败（这正是要修的），但要如实记录。
-
-#### P0.4 Spike S1：storageDomain 语义
-
-- 问题：`table.get` 返回引用还是副本？`put` 是否同步持久化、是否按调用顺序落盘？`entries()` 遍历期间 `put` 的行为？单条记录大小上限？有没有多记录事务？
-- 方法：在开发用 DSH Host 里加载一个只读诊断插件（放在仓库外），逐项测试；结论写进 `docs/refactor/spikes.md`。
-- 影响：Executor 已经深拷贝工作集，不依赖 `get` 返回副本；但如果 `get` 返回引用，旧代码"先改对象、后失败"会污染内存状态，P1.7 迁移时要特别注意。如果 `put` 不保证顺序落盘，`recover()` 的前提不成立，见 §14。
-
-#### P0.5 Spike S2：激活能否挂作用域工具
-
-- 问题：`ctx.subagents.startActivation` 能否为单次激活注入工具（类似 `agents.create` 的 `setup`）？工具处理函数能否拿到调用方会话 id（用于 Policy 判断调用者）？
-- 已知先例：Copilot 用 `ctx.agents.create({setup})` + `agentCtx.tools.register(copilotToolDefinition(projectId))`（`lab-service.js:1386`、`:1546`）；controller 会话用 `agents.create/resume`（`orchestrator.js:329–333`）。
-- 结论分支：能注入 → 专家激活直接用 `startActivation`；不能 → 每次激活用 `agents.create({parent?, setup})` 创建子会话，并在父会话追加 `subagent/catalog` 以保持会话树（Copilot 已这样做）。
-
-#### P0.6 Spike S3：DSH 会话保留与可写性
-
-- 问题：DSH 是否按时间或容量清理 `~/.dsh/sessions`？能否把某些会话标记为永久保留？插件能否创建会话并写入事件（用于把 Codex 执行日志镜像进 DSH）？`readSurface` 返回的工具调用是否带稳定 id？
-- 结论分支见 §14；D15 在此确认。
-
-#### P0.7 Spike S4：domain 版本升级
-
-- 问题：`storageDomain.open` 用新版本号打开旧数据时的行为（报错 / 迁移钩子 / 允许新增表）。
-- 结论决定 §8.3 第 2 步走哪条路。
-
-#### P0.8 基线指标采集
-
-- 在真实项目（只读）上采集：每 cycle 的 advisor / scheduler 延迟、启动延迟、时间加权平均并发、GPU 空闲空洞时长、advisor 输入大小、store 体量。写入 `docs/refactor/baseline.json`。只用于对比，不用于决定是否做某项（见 `docs` 中的规模目标）。
-
-**P0 验收**：P0.2、P0.3 测试通过；四个 spike 结论写入 `spikes.md`；D15 已确认；基线指标已记录。
+Format of each WP: **Goal / Files / Steps / Invariants / Tests / Acceptance**. Items marked ✅ are done in the patch, and the executor only needs to re-check them.
 
 ---
 
-### P1 · 确定性内核
+### P0 · Foundation: test tooling, simulator, spikes, hotfixes
 
-#### P1.1 ✅ 变更 reducer 与状态迁移表
+#### P0.1 ✅ Fix the coordinator local-queue crash (K1)
 
-- 文件：`host/kernel/mutations.js`。
-- 复核：迁移表与 `runtime.js` / `orchestrator.js` / `lab-service.js` / `reconcile.js` 中所有状态写入逐条核对（列表见本文 §7.2）；P1.7 迁移每个写者时如果发现表里缺少的迁移，**先确认它是合法业务路径**再加进表，并在 PROGRESS.md 记录。
+- Files: `host/cluster.js`, `scripts/cluster-fleet-selftest.mjs`.
+- Done: `queuePosition(entry.requestId)` → `queuePosition(request.requestId)`; new regression test "a local request queues on a full machine and returns its position" (returned 500 before the fix).
+- Re-check: `node scripts/cluster-fleet-selftest.mjs` all PASS.
 
-#### P1.2 事件保留与冷段归档
+#### P0.2 Fake DSH runtime environment
 
-- ✅ 删除 `EVENT_RETENTION` 的删除逻辑；新增仅限恢复使用的 `deleteEventRecord`。
-- 待做：
-  1. `host/kernel/eventlog.js`：冷段归档（§8.4）、`listEvents(projectId, after, limit)` 跨冷段读取、`getEvent(projectId, seq)`。
-  2. `snapshots` 表：每 1,000 个 revision 写一个投影快照（节点 id → `{status, rev, priority, claim, parentIds}` 的紧凑形式），供 `dag_diff` 的 gap 处理和快速重建使用。
-  3. `store.listEvents` 加 `limit` 参数（现在一次返回全部）。
-- 测试：归档后 `listEvents` 结果与归档前一致；冷段校验失败时拒绝移出；快照 + 回放重建的投影与全量重建一致。
+- Goal: let runtime / orchestrator / the expert runtime run without DSH.
+- Files: new `scripts/lib/fake-dsh.mjs`; move `fakeSubprocess` from `scripts/selftest.mjs` in for reuse.
+- Steps:
+  1. Implement `fakeCtx({clock})`, providing `storageDomain` (using `memory-domain.mjs`), `subprocess`, `agents.create/resume/get`, `subagents.startActivation`, `sessionQuery.readSurface/readSession`, `sessions.get().append`, `tools.register`, `logger`, `on('session/event')`.
+  2. Fake session storage: each session stores `{sessionId, parentId, label, preset, messages[], toolCalls[], usage}`, and `readSurface` returns rows shaped like real DSH (see the mapping in `host/transcript.js`).
+  3. `startActivation` accepts a "scripted model": find a script by label prefix or preset, and the script returns `structured_output` or a series of tool calls based on the input.
+- Tests: run the existing `orchestrator.runCycle` once end to end with the fake ctx (scripted advisor and scheduler outputs).
+- Acceptance: `scripts/fake-dsh-selftest.mjs` passes; the event type sequence produced by runCycle matches the real environment (compared against one real cycle recorded in `docs/refactor/baseline.json`).
+
+#### P0.3 Simulator
+
+- Goal: scale and correctness acceptance for every phase.
+- Files: `scripts/sim/harness.mjs`, `scripts/sim/fake-worker.mjs`, `scripts/sim/fake-expert.mjs`, `scripts/sim/invariants.mjs`, `scripts/sim/scenarios/*.mjs`, `scripts/sim/run.mjs`.
+- Steps:
+  1. **Clock injection**: change every `Date.now()` and timer in `runtime.js`, `auto.js`, `cluster.js`, `orchestrator.js` to go through injected `clock` and `timers` (real implementations by default). This is a zero-behaviour-change refactor, in its own commit.
+  2. **Virtual clock**: a discrete event scheduler (see how `scripts/sim/gang-starvation.mjs` is written), supporting `advance(ms)` and "run to the next event".
+  3. **Fake worker**: after a node starts, it completes in virtual time according to distributions (duration, success rate, metrics), writing the report through the runtime's normal completion path.
+  4. **Fake expert**: a scripted strategy (random proposals + configurable duplicate rate + configurable latency), or a low-cost model (optional, off by default).
+  5. **Invariant checker**: runs the invariants of §11.3 after every commit; on failure outputs a minimal reproduction (seed + event prefix).
+  6. **Report**: JSON, with invariant results and metrics (§13.2).
+  7. Scenarios in §11.2; the P0 phase implements S1, S2, S5, S6, S9 (S9 exists already).
+- Acceptance: `node scripts/sim/run.mjs --scenario all --seed 1..5` runs through on the baseline code, recording baseline metrics in `docs/refactor/baseline.json`. Invariant failures are allowed on the baseline (that's exactly what's to be fixed), but must be recorded truthfully.
+
+#### P0.4 Spike S1: storageDomain semantics
+
+- Questions: does `table.get` return a reference or a copy? Does `put` persist synchronously, and does it hit disk in call order? How does `put` behave during an `entries()` iteration? Single-record size limit? Are there multi-record transactions?
+- Method: load a read-only diagnostic plugin (kept outside the repo) into a dev DSH Host and test item by item; write the conclusions into `docs/refactor/spikes.md`.
+- Impact: the Executor already deep-copies the working set and doesn't rely on `get` returning a copy; but if `get` returns a reference, old code that "mutates the object first, fails later" pollutes in-memory state, which needs special care during the P1.7 migration. If `put` doesn't guarantee ordered persistence, the premise of `recover()` fails; see §14.
+
+#### P0.5 Spike S2: can activations mount scoped tools
+
+- Questions: can `ctx.subagents.startActivation` inject tools for a single activation (like the `setup` of `agents.create`)? Can the tool handler get the caller's session id (for Policy to identify the caller)?
+- Known precedents: Copilot uses `ctx.agents.create({setup})` + `agentCtx.tools.register(copilotToolDefinition(projectId))` (`lab-service.js:1386`, `:1546`); the controller session uses `agents.create/resume` (`orchestrator.js:329–333`).
+- Conclusion branches: can inject → expert activations use `startActivation` directly; cannot → each activation creates a child session with `agents.create({parent?, setup})` and appends `subagent/catalog` on the parent session to keep the session tree (Copilot already does this).
+
+#### P0.6 Spike S3: DSH session retention and writability
+
+- Questions: does DSH clean up `~/.dsh/sessions` by time or capacity? Can some sessions be marked to be kept forever? Can a plugin create sessions and write events (to mirror Codex execution logs into DSH)? Do tool calls returned by `readSurface` carry stable ids?
+- Conclusion branches in §14; D15 is confirmed here.
+
+#### P0.7 Spike S4: domain version upgrade
+
+- Question: the behaviour of `storageDomain.open` when opening old data with a new version number (error / migration hook / allows new tables).
+- The conclusion decides which path step 2 of §8.3 takes.
+
+#### P0.8 Baseline metrics collection
+
+- Collect on a real project (read-only): advisor / scheduler latency per cycle, start latency, time-weighted average concurrency, GPU idle gap durations, advisor input size, store volume. Write into `docs/refactor/baseline.json`. For comparison only, not for deciding whether to do something (see the scale targets in `docs`).
+
+**P0 acceptance**: P0.2, P0.3 tests pass; the four spike conclusions are written into `spikes.md`; D15 is confirmed; baseline metrics are recorded.
+
+---
+
+### P1 · Deterministic kernel
+
+#### P1.1 ✅ Mutation reducers and state transition table
+
+- Files: `host/kernel/mutations.js`.
+- Re-check: check the transition table item by item against every state write in `runtime.js` / `orchestrator.js` / `lab-service.js` / `reconcile.js` (list in §7.2 of this doc); when migrating each writer in P1.7, if a transition missing from the table turns up, **first confirm it's a legitimate business path** before adding it, and record it in PROGRESS.md.
+
+#### P1.2 Event retention and cold-segment archiving
+
+- ✅ Removed the `EVENT_RETENTION` deletion logic; added `deleteEventRecord` for recovery use only.
+- To do:
+  1. `host/kernel/eventlog.js`: cold-segment archiving (§8.4), `listEvents(projectId, after, limit)` reading across cold segments, `getEvent(projectId, seq)`.
+  2. `snapshots` table: write a projection snapshot every 1,000 revisions (a compact form of node id → `{status, rev, priority, claim, parentIds}`), used for `dag_diff` gap handling and fast rebuilds.
+  3. Add a `limit` parameter to `store.listEvents` (it currently returns everything at once).
+- Tests: `listEvents` results are identical before and after archiving; moving out is refused when the cold segment checksum fails; the projection rebuilt from snapshot + replay matches a full rebuild.
 
 #### P1.3 ✅ Executor
 
-- 文件：`host/kernel/executor.js`。
-- 待补：
-  1. 持久化幂等表（`idempotency`，保留 7 天）替换当前的进程内 Map（进程重启后 MCP 重试也能识别）。
-  2. 性能：5,000 节点时单次 commit p99 < 20 ms（模拟器 S2 测）。
+- Files: `host/kernel/executor.js`.
+- To add:
+  1. A persisted idempotency table (`idempotency`, kept 7 days) replacing the current in-process Map (so MCP retries are recognized even after a process restart).
+  2. Performance: single commit p99 < 20 ms at 5,000 nodes (measured by simulator S2).
 
 #### P1.4 ✅ Projection
 
-- 文件：`host/kernel/projection.js`。
-- 待补：启动时为每个项目 `load()`；`kernel.consistencyCheckEvery` 开关。
+- Files: `host/kernel/projection.js`.
+- To add: `load()` for each project at startup; the `kernel.consistencyCheckEvery` switch.
 
 #### P1.5 ✅ EventBus
 
-- 文件：`host/kernel/bus.js`。
+- Files: `host/kernel/bus.js`.
 
-#### P1.6 Trace 层
+#### P1.6 Trace layer
 
-- ✅ `host/kernel/trace.js`：label、digest、TraceRef、环境 cause、因果链回溯。
-- 待做：
-  1. `activations` 表和 `activation.open/close` mutation；事件 `activation/started`、`activation/finished`、`activation/failed`。
-  2. 现有三类 LLM 调用先接入（不改行为）：`orchestrator.runRole`（advisor / scheduler）、`gc.run`、Copilot。每次调用开一条 activation 记录，`sessionId` 指向 DSH 会话，`inputDigest` 是渲染后 prompt 的摘要；label 改为 `sessionLabel(...)` 规范（旧 label `mirl-<role>…` 在 activation 记录中保留为 `legacyLabel`）。
-  3. `trace_explain` 服务方法与 HTTP / MCP 只读接口。
-- 测试：一次 cycle 之后，`trace_explain(新节点)` 能回溯到 advisor 的 activation 和 DSH 会话 id。
+- ✅ `host/kernel/trace.js`: label, digest, TraceRef, ambient cause, cause-chain walk-back.
+- To do:
+  1. The `activations` table and the `activation.open/close` mutations; events `activation/started`, `activation/finished`, `activation/failed`.
+  2. Wire in the existing three kinds of LLM calls first (no behaviour change): `orchestrator.runRole` (advisor / scheduler), `gc.run`, Copilot. Each call opens an activation record, `sessionId` points at the DSH session, `inputDigest` is a digest of the rendered prompt; labels switch to the `sessionLabel(...)` convention (the old label `mirl-<role>…` is kept as `legacyLabel` in the activation record).
+  3. The `trace_explain` service method and read-only HTTP / MCP interfaces.
+- Tests: after one cycle, `trace_explain(new node)` can walk back to the advisor's activation and DSH session id.
 
-#### P1.7 迁移所有写者（零行为变化）
+#### P1.7 Migrate all writers (zero behaviour change)
 
-- 目标：G1。这是 P1 工作量最大的部分。
-- 顺序（从简单到复杂，每个文件一个提交）：
-  - **P1.7a** `reconcile.js`（6 处写入）：启动修复；actor `{kind:'system', id:'reconcile'}`；顺带增加"清理残留 claim"（planned 且有 claim 的节点 → `node.releaseClaim` + 释放租约）。
-  - **P1.7b** `auto.js`（2 处，含锁外 `saveEvent`，K3）：自动挡状态写入改为 `project.update` + `event.record`。
-  - **P1.7c** `gc.js`（5 处，含锁外 `appendEvent`，K3）。
-  - **P1.7d** `orchestrator.js`（20 处，含锁外 `persistEvent`，K3）：提案、建子节点、封存、批准 / 拒绝、run 记录、cycle 记录。`createChild` 改为在一次 commit 里同时 `node.create` 子节点和 `node.update` 父节点（原子化）。
-  - **P1.7e** `runtime.js`（`persistNode` 和 3 处直接写入）：`persistNode` 改为调用 `executor.commitLocked` 的薄包装，再逐个调用点改成显式 mutation。
-  - **P1.7f** `lab-service.js`（28 处）：项目 CRUD、节点编辑、dashboard、Copilot。
-- 规则：
-  1. 旧事件名和 `data` 字段保持不变（用 `eventType` / `eventData` 覆盖）。
-  2. 旧代码中 `project.revision += 1` 的手工自增全部删除，由 Executor 统一推进。
-  3. 调用方已持有 `withProjectLock` 时用 `commitLocked`，不要嵌套 `commit`（会死锁）。
-  4. 每迁移一个文件，运行模拟器 S14（遗留对等）确认事件类型序列不变。
-- 最后一步 **P1.7g**：`host/kernel/write-guard.js`，用 AsyncLocalStorage 标记"处于 Executor 内"，包装 store 的 `saveNode/saveProject/appendEvent/deleteNode/saveRun/saveCycle/deleteProject`；`kernel.strictWrites=throw` 时在标记外调用即抛错。
-- 验收：`strictWrites=throw` 下全部测试和模拟场景通过；`grep -n "store\.\(save\|appendEvent\|delete\)" host/*.js` 只剩 `kernel/` 内的调用。
+- Goal: G1. This is the largest part of P1.
+- Order (simple to complex, one commit per file):
+  - **P1.7a** `reconcile.js` (6 writes): startup repair; actor `{kind:'system', id:'reconcile'}`; along the way add "clean up leftover claims" (planned nodes with a claim → `node.releaseClaim` + release the lease).
+  - **P1.7b** `auto.js` (2 writes, including the out-of-lock `saveEvent`, K3): auto-mode state writes become `project.update` + `event.record`.
+  - **P1.7c** `gc.js` (5 writes, including the out-of-lock `appendEvent`, K3).
+  - **P1.7d** `orchestrator.js` (20 writes, including the out-of-lock `persistEvent`, K3): proposals, child creation, sealing, approve / reject, run records, cycle records. `createChild` becomes a single commit with both `node.create` of the child and `node.update` of the parent (atomic).
+  - **P1.7e** `runtime.js` (`persistNode` and 3 direct writes): `persistNode` becomes a thin wrapper calling `executor.commitLocked`, then each call site is changed to an explicit mutation one by one.
+  - **P1.7f** `lab-service.js` (28 writes): project CRUD, node editing, dashboard, Copilot.
+- Rules:
+  1. Old event names and `data` fields stay unchanged (overridden with `eventType` / `eventData`).
+  2. Delete all manual `project.revision += 1` increments in old code; the Executor advances it uniformly.
+  3. When the caller already holds `withProjectLock`, use `commitLocked`; don't nest `commit` (it deadlocks).
+  4. After migrating each file, run simulator S14 (legacy parity) to confirm the event type sequence is unchanged.
+- Final step **P1.7g**: `host/kernel/write-guard.js`, using AsyncLocalStorage to mark "inside the Executor" and wrapping the store's `saveNode/saveProject/appendEvent/deleteNode/saveRun/saveCycle/deleteProject`; with `kernel.strictWrites=throw`, calls outside the mark throw.
+- Acceptance: all tests and simulation scenarios pass under `strictWrites=throw`; `grep -n "store\.\(save\|appendEvent\|delete\)" host/*.js` finds only calls inside `kernel/`.
 
-#### P1.8 读路径改走 Projection（K4）
+#### P1.8 Read paths go through the Projection (K4)
 
-- 29 处 `listNodes` 调用逐个改为 Projection 查询（`runnable`、`listByStatus`、`children` 等）。`store.listNodes` 保留，但只用于 `projection.load`。
-- 热路径优先：`auto.tickOne`、`runtime.pumpLeases`、`runtime.runningNodes`（`ensureCapacity`）、`snapshot.*`、`getState`。
-- 验收：模拟器 S2（5,000 节点 × 10 项目）中 tick 的 CPU 时间下降一个数量级以上；`checkConsistency` 始终为空。
+- Change the 29 `listNodes` calls one by one into Projection queries (`runnable`, `listByStatus`, `children`, etc.). `store.listNodes` is kept, but only used for `projection.load`.
+- Hot paths first: `auto.tickOne`, `runtime.pumpLeases`, `runtime.runningNodes` (`ensureCapacity`), `snapshot.*`, `getState`.
+- Acceptance: in simulator S2 (5,000 nodes × 10 projects) tick CPU time drops by more than an order of magnitude; `checkConsistency` is always empty.
 
-#### P1.9 增量状态接口（K5）
+#### P1.9 Incremental state interface (K5)
 
-- `getState(projectId, sinceRevision)` 改为：`sinceRevision` 等于当前 revision → `{unchanged:true}`（保持现状）；小于当前 revision 且在快照窗口内 → `{revision, changed:[节点], removed:[id], events:[…]}`；否则全量。
-- 新增 `GET /projects/:id/events/watch?after=&timeoutMs=`（长轮询，基于 `bus.waitForEvents`），以及 SSE 变体。
-- `client.js`：轮询改为长轮询；本地维护节点 Map，按增量合并。
-- 验收：2,000 节点项目，UI 稳态带宽 < 10 KB/s；节点变化在 UI 上 1 秒内可见。
+- `getState(projectId, sinceRevision)` becomes: `sinceRevision` equal to the current revision → `{unchanged:true}` (as now); less than the current revision and within the snapshot window → `{revision, changed:[nodes], removed:[id], events:[…]}`; otherwise full.
+- Add `GET /projects/:id/events/watch?after=&timeoutMs=` (long polling, based on `bus.waitForEvents`), and an SSE variant.
+- `client.js`: polling becomes long polling; maintain a local node Map, merged incrementally.
+- Acceptance: for a 2,000-node project, steady-state UI bandwidth < 10 KB/s; node changes visible in the UI within 1 second.
 
-#### P1.10 Domain v2 迁移
+#### P1.10 Domain v2 migration
 
-- 按 §8.3 实现；`scripts/export-domain.mjs`、`scripts/import-domain.mjs`。
-- 验收：用一份真实 v1 数据的导出副本做迁移，迁移后启动、`checkConsistency` 为空、UI 正常；回滚（导入备份）后 v1 代码正常启动。
+- Implement per §8.3; `scripts/export-domain.mjs`, `scripts/import-domain.mjs`.
+- Acceptance: migrate an exported copy of real v1 data; after migration it starts, `checkConsistency` is empty, and the UI works; after rollback (importing the backup) the v1 code starts normally.
 
-**P1 验收**：§11.3 不变式 I1–I3、I8、I16 在所有场景通过；S2 性能达标；S5（随机崩溃点）恢复后不变式成立；S14 遗留对等通过。
+**P1 acceptance**: §11.3 invariants I1–I3, I8, I16 pass in all scenarios; S2 performance meets targets; invariants hold after recovery in S5 (random crash points); S14 legacy parity passes.
 
 ---
 
-### P2 · Policy 与接入面统一
+### P2 · Policy and unified access surface
 
-#### P2.1 Command 模型
+#### P2.1 Command model
 
-- 文件：`host/kernel/commands.js`；改 `host/http.js`、`host/mcp.js`、`host/agent-tool.js`、`lab-service.agentTool`。
-- 步骤：定义 action 目录（现有 49 个 agent-tool action + HTTP 路由 + MCP 工具去重后的并集），每个 action 声明 `{irreversibility: L0..L3, target, payloadSchema(zod), handler}`；三个接入面都改成"构造 Command → `policy.authorize` → handler（handler 内部调用 Executor）"。
-- 测试：每个 action 至少一个成功路径和一个失败路径。
+- Files: `host/kernel/commands.js`; changes to `host/http.js`, `host/mcp.js`, `host/agent-tool.js`, `lab-service.agentTool`.
+- Steps: define the action catalog (the deduplicated union of the existing 49 agent-tool actions + HTTP routes + MCP tools), each action declaring `{irreversibility: L0..L3, target, payloadSchema(zod), handler}`; all three access surfaces become "build a Command → `policy.authorize` → handler (which calls the Executor internally)".
+- Tests: at least one success path and one failure path per action.
 
-#### P2.2 Policy 与能力表（K6，B1）
+#### P2.2 Policy and capability table (K6, B1)
 
-- 文件：`host/kernel/policy.js`。
-- 不可逆等级：
+- Files: `host/kernel/policy.js`.
+- Irreversibility levels:
 
-  | 等级 | 例子 | 要求 |
+  | Level | Examples | Requirement |
   |---|---|---|
-  | L0 | 读 | 任何已认证 actor |
-  | L1 | 建 planned 节点、改优先级、defer planned、写笔记本 | 能力表允许 |
-  | L2 | 取消 planned、复活、跨分区改优先级、批准提案 | 能力表允许 + 至少 1 条已验证证据（专家） |
-  | L3 | 取消 running、删除、GC worktree、合并、抢占 | 人类，或 arbiter + 至少 2 条已验证证据 + 否决窗口 |
+  | L0 | Reads | Any authenticated actor |
+  | L1 | Create planned nodes, change priority, defer planned, write notebooks | Allowed by the capability table |
+  | L2 | Cancel planned, revive, change priority across partitions, approve proposals | Allowed by the capability table + at least 1 verified piece of evidence (experts) |
+  | L3 | Cancel running, delete, GC worktrees, merge, preempt | Human, or arbiter + at least 2 verified pieces of evidence + veto window |
 
-- 能力表（默认拒绝）：
+- Capability table (deny by default):
 
-  | actor | 允许 |
+  | actor | Allowed |
   |---|---|
-  | `human`（UI） | 全部 |
-  | `human`（L1 主会话 / Copilot） | 全部 L0–L2；L3 需要 UI 确认 |
+  | `human` (UI) | Everything |
+  | `human` (L1 main session / Copilot) | All of L0–L2; L3 needs UI confirmation |
   | `mcp:read` | L0 |
-  | `mcp:control` | 按 token 绑定的 action 白名单 |
-  | `expert:explorer` | L0；意图：`create`、`defer:own`、`set_priority:scope`、`ledger`、`claim`、`escalate`、`dispute` |
-  | `expert:curator` | L0；意图：`defer`、`mark_redundant`、`ledger` |
-  | `expert:arbiter` | L0；意图：全部；对 L3 只能"确认 / 否决" |
-  | `expert:postmortem` | L0；意图：`ledger`、`create`（重试建议）、GC 建议 |
-  | `dispatcher:*` | 只能经安全包络：`dispatch.start`、`dispatch.defer`、`dispatch.release`；`dispatch.preempt` 需 `cluster.preemption.enabled` |
-  | `system` | 全部（仅内核内部） |
+  | `mcp:control` | Action allow-list bound to the token |
+  | `expert:explorer` | L0; intents: `create`, `defer:own`, `set_priority:scope`, `ledger`, `claim`, `escalate`, `dispute` |
+  | `expert:curator` | L0; intents: `defer`, `mark_redundant`, `ledger` |
+  | `expert:arbiter` | L0; intents: all; for L3 only "confirm / veto" |
+  | `expert:postmortem` | L0; intents: `ledger`, `create` (retry suggestions), GC suggestions |
+  | `dispatcher:*` | Only via the safety envelope: `dispatch.start`, `dispatch.defer`, `dispatch.release`; `dispatch.preempt` requires `cluster.preemption.enabled` |
+  | `system` | Everything (kernel-internal only) |
 
-- `metainfer_lab` 全局工具：保留给人类会话；Lab 自己创建的 agent（worker、专家、策略）改为在 `setup` 中注册作用域工具（依赖 spike S2），并在 Policy 里按调用会话的 preset 拒绝越权调用，返回 `forbidden_action`。
-- 测试：用 lab-worker preset 调 `cancel_node` → `forbidden_action`；专家调 `node.cancel` → `forbidden_action`。
+- The global `metainfer_lab` tool: kept for human sessions; agents the Lab creates itself (workers, experts, strategies) instead register scoped tools in `setup` (depends on spike S2), and Policy rejects out-of-scope calls by the calling session's preset, returning `forbidden_action`.
+- Tests: calling `cancel_node` with the lab-worker preset → `forbidden_action`; an expert calling `node.cancel` → `forbidden_action`.
 
-#### P2.3 MCP 拆分与写能力
+#### P2.3 MCP split and write capability
 
-- read 与 control 两个端点；control 必须带 token，写请求必须带 `idempotencyKey`；新增 `watch_events`（长轮询）、`get_overview`（项目摘要：状态计数、运行中、排队与预留、最近事件）、`trace_explain`。
-- 测试：重复的 `idempotencyKey` 返回第一次结果且不重复写。
+- Two endpoints, read and control; control must carry a token, and write requests must carry an `idempotencyKey`; add `watch_events` (long polling), `get_overview` (project summary: status counts, running, queued and reserved, recent events), `trace_explain`.
+- Tests: a repeated `idempotencyKey` returns the first result without writing again.
 
-#### P2.4 actor 全覆盖
+#### P2.4 Full actor coverage
 
-- 每条事件都有 `actor`；遗留路径用 `legacy` actor，P4 结束时 `legacy` 计数为 0（模拟器统计）。
+- Every event has an `actor`; legacy paths use the `legacy` actor, and by the end of P4 the `legacy` count is 0 (counted by the simulator).
 
-**P2 验收**：越权测试全部返回 `forbidden_action`；MCP 写入幂等；所有事件带 actor。
+**P2 acceptance**: all out-of-scope tests return `forbidden_action`; MCP writes are idempotent; all events carry an actor.
 
 ---
 
 ### P3 · Dispatcher
 
-#### P3.1 ✅ 契约与安全包络
+#### P3.1 ✅ Contracts and safety envelope
 
-- 文件：`host/dispatch/types.js`、`host/dispatch/envelope.js`。
+- Files: `host/dispatch/types.js`, `host/dispatch/envelope.js`.
 
 #### P3.2 ✅ LocalPoolBroker
 
-- 文件：`host/dispatch/brokers.js`。
-- 待补：启动时用 Projection 中 running 节点的 `lease`（broker 为 `local-pool`）调用 `adopt()` 重建内存账本。
+- Files: `host/dispatch/brokers.js`.
+- To add: at startup, call `adopt()` with the `lease` of running nodes in the Projection (broker `local-pool`) to rebuild the in-memory ledger.
 
-#### P3.3 ✅ ClusterBroker（适配器）
+#### P3.3 ✅ ClusterBroker (adapter)
 
-- 待补（随 P3.7）：coordinator 提供 `/v1/verify` 后改用服务端校验；提供推送后实现 `watch`。
+- To add (with P3.7): switch to server-side verification once the coordinator provides `/v1/verify`; implement `watch` once push is provided.
 
 #### P3.4 ✅ DeterministicStrategy
 
-- 待补：`usageBySource` 接入真实统计（按 `priority.by` 汇总已完成和运行中节点的 GPU 秒，来源于事件或 coordinator 的 `accountUsage`）。
+- To add: wire `usageBySource` to real statistics (summing GPU-seconds of completed and running nodes by `priority.by`, from events or the coordinator's `accountUsage`).
 
-#### P3.5 ✅ Dispatcher 宿主（生效 / 影子 / 回退）
+#### P3.5 ✅ Dispatcher host (active / shadow / fallback)
 
-#### P3.6 接入运行路径（切换）
+#### P3.6 Wiring into the run path (cutover)
 
-- 目标：Dispatcher 成为唯一的启动路径。
-- 步骤：
-  1. `runtime.start(projectId, nodeId, {dispatchLease, decisionId})`：带 `dispatchLease` 时跳过项目 GPU 配额检查、`ensureCapacity` 和 `cluster.acquire`，直接把租约写入 `node.lease`（字段沿用现有形状：`leaseId/machineId/deviceIds/pool/expiresAt/renewedAt`，新增 `broker/hardEndAt/machines`）。不带时保持旧行为（兼容开关关闭时使用）。
-  2. 在 `index.js` 为每个项目创建 Dispatcher（项目创建 / 删除时增删），`launcher = { start: (p, n, {lease, decisionId}) => runtime.start(p, n, {dispatchLease: lease, decisionId}) }`。
-  3. `LegacyLlmStrategy`（`host/dispatch/legacy-llm-strategy.js`）：被 `dispatch/*`、`node/*` 事件唤醒（去抖 5 s），调用现有 scheduler 角色（经 P1.6 的 activation 记录），把输出的 starts 逐个转为"acquire → submit"。这是旧 `dispatch.mode: llm` 的等价物，也是第一个 agent 型策略。
-  4. `orchestrator.applySchedulerOutput` 不再直接调用 `runtime.start`；`auto.tickOne` 在 `dispatch.strategy ≠ legacy-llm` 时不再跑 scheduler pass（K18）。
-  5. `runtime.pumpLeases` 删除"申请"分支，只保留"已授予未启动"的恢复分支，并把它移到 Dispatcher 的启动对账里（P1.7a 的 claim 清理一起做）。
-  6. 人建节点默认 `priority.class = 'p0'`（B5）：`lab-service` 建节点时设置；p0 节点不经任何 LLM。
-- 不变式：I4、I5、I11、I12、I15。
-- 测试：模拟器 S1、S6、S7、S8；p0 节点从提交到启动 < 1 s（本地池、有空闲容量时）。
+- Goal: the Dispatcher becomes the only start path.
+- Steps:
+  1. `runtime.start(projectId, nodeId, {dispatchLease, decisionId})`: with `dispatchLease`, skip the project GPU quota check, `ensureCapacity` and `cluster.acquire`, and write the lease straight into `node.lease` (fields keep the existing shape: `leaseId/machineId/deviceIds/pool/expiresAt/renewedAt`, adding `broker/hardEndAt/machines`). Without it keep the old behaviour (used when the compatibility switch is off).
+  2. In `index.js`, create a Dispatcher per project (added/removed on project create/delete), with `launcher = { start: (p, n, {lease, decisionId}) => runtime.start(p, n, {dispatchLease: lease, decisionId}) }`.
+  3. `LegacyLlmStrategy` (`host/dispatch/legacy-llm-strategy.js`): woken by `dispatch/*`, `node/*` events (5 s debounce), calls the existing scheduler role (via P1.6's activation record), and turns the output starts into "acquire → submit" one by one. This is the equivalent of the old `dispatch.mode: llm`, and the first agent-type strategy.
+  4. `orchestrator.applySchedulerOutput` no longer calls `runtime.start` directly; `auto.tickOne` no longer runs the scheduler pass when `dispatch.strategy ≠ legacy-llm` (K18).
+  5. Delete the "request" branch of `runtime.pumpLeases`, keeping only the "granted but not started" recovery branch, and move it into the Dispatcher's start reconciliation (together with P1.7a's claim cleanup).
+  6. Human-created nodes default to `priority.class = 'p0'` (B5): set when `lab-service` creates nodes; p0 nodes go through no LLM.
+- Invariants: I4, I5, I11, I12, I15.
+- Tests: simulator S1, S6, S7, S8; p0 nodes from submission to start < 1 s (local pool, with free capacity).
 
-#### P3.7 coordinator：硬结束时间、推送、校验（K12、K13）
+#### P3.7 coordinator: hard end time, push, verification (K12, K13)
 
-- 文件：`host/cluster.js`（服务端部分）、`host/dispatch/brokers.js`。
-- 步骤：
-  1. `/v1/acquire` 接受 `walltimeMs` 和 `shapes`；签发时写 `hardEndAt = grantedAt + walltimeMs`；`/v1/renew` 只推后 `expiresAt`，不允许超过 `hardEndAt + grace`（grace 默认 120 s）。
-  2. `/v1/extend {leaseId, extraMs, reason}`：显式延长，重新经过规划（P3.5 之后检查是否与预留冲突），返回 `extended | denied`。
-  3. `/v1/verify {leaseId, holderId, projectId, nodeId}` → `{valid}`。
-  4. `/v1/watch?holderId=&after=`：长轮询推送 `granted`、`reserved`、`reservation_moved`、`imminent`、`revoked`、`preempt_requested`；事件存在 coordinator 的追加日志里（P3.5.1）。
-  5. `ClusterBroker.watch` 消费推送；收到 `granted` 后立即唤醒策略（不再等 2 秒轮询）。
-  6. 兼容：老版本 Lab 不传 `walltimeMs` 时 `hardEndAt = null`，规划器把它视为"结束时间未知"（无法据此预留，见规划器测试）。
-- 测试：续约不能越过 `hardEndAt + grace`；`verify` 拒绝别人的租约；授予到启动 < 3 s（模拟）。
+- Files: `host/cluster.js` (server part), `host/dispatch/brokers.js`.
+- Steps:
+  1. `/v1/acquire` accepts `walltimeMs` and `shapes`; on issuance write `hardEndAt = grantedAt + walltimeMs`; `/v1/renew` only pushes `expiresAt` later, never beyond `hardEndAt + grace` (grace defaults to 120 s).
+  2. `/v1/extend {leaseId, extraMs, reason}`: explicit extension, re-planned (after P3.5, check for conflicts with reservations), returning `extended | denied`.
+  3. `/v1/verify {leaseId, holderId, projectId, nodeId}` → `{valid}`.
+  4. `/v1/watch?holderId=&after=`: long-polling push of `granted`, `reserved`, `reservation_moved`, `imminent`, `revoked`, `preempt_requested`; events are stored in the coordinator's append log (P3.5.1).
+  5. `ClusterBroker.watch` consumes the push; on `granted` it wakes the strategy immediately (no more waiting for the 2-second poll).
+  6. Compatibility: when an old Lab version doesn't pass `walltimeMs`, `hardEndAt = null`, and the planner treats it as "end time unknown" (can't reserve based on it; see planner tests).
+- Tests: renewal cannot go beyond `hardEndAt + grace`; `verify` rejects other holders' leases; grant to start < 3 s (simulated).
 
-#### P3.8 节点优先级字段落地
+#### P3.8 Landing the node priority field
 
-- 迁移时补默认值（§8.3）；UI 显示 class；人类可在 UI 改 class（L1）。
+- Fill defaults during migration (§8.3); the UI shows the class; humans can change the class in the UI (L1).
 
-**P3 验收**：S1、S6、S7、S8 通过；I4、I5、I11、I12、I15 成立；`dispatch.strategy=legacy-llm` 时行为与旧版一致（S14）。
-
----
-
-### P3.5 · 中心资源管理器（多机任务）
-
-背景：现有 `planFleetAllocation` 已经是全有或全无的原子分配，但只看"此刻空闲"的卡，`dispatchQueue` 贪心分配导致多机任务被饿死（K11，模拟已证实）。本阶段把 coordinator 改成四段流水线：
-
-```
-请求 ─► ① 准入 ─► ② 定序（P7 起可争论）─► ③ 规划（时间线：预留 + 回填）─► ④ 原子签发 ─► 推送
-触发：请求到达 / 释放 / 过期 / 机器上下线 / 轮次结束 / 定时兜底（30 s）
-```
-
-#### P3.5.1 coordinator 内部重构与日志式持久化（K14）
-
-- 文件：新建 `host/coordinator/state.js`、`host/coordinator/server.js`；`host/cluster.js` 保留门面和 `createClusterAdmin`，服务端逻辑移入 `coordinator/`。
-- 步骤：
-  1. 状态变更改为追加写日志 `<stateFile>.journal.jsonl`（每行 `{seq, at, op, data}`），每 1,000 条或每 10 分钟写一次快照 `<stateFile>`，启动时快照 + 日志重放。
-  2. `cluster.js` 中的放置逻辑（`machineCandidateList`、`allocateFromCandidates`、`planFleetAllocation`）改为调用 `coordinator/gang-planner.js`，**只保留一条放置路径**（CLAUDE.md 的单一路径原则）。`planFleetAllocation` 的偏好排序（`prefer`、`preferColocate`）移进规划器（规划器目前只实现了硬约束和 best-fit，偏好在这一步补上，补的时候加测试）。
-- 测试：现有 `cluster-fleet-selftest`、`placement-selftest` 全部保持通过；崩溃重放后状态一致。
-
-#### P3.5.2 ✅ 多形状与约束放置
-
-- 文件：`host/coordinator/gang-planner.js`（`requestShapes`、`placeShape`）。
-- 已实现：多形状按偏好顺序尝试；约束 `machineIds / excludeMachineIds / machineLabels / gpuModels / colocate`；best-fit（优先放在空闲卡最少但够用的机器上，把整机留给多机任务）。
-- 待补：`excludeMachineLabels`、`excludeGpuModels`、`prefer`、`preferColocate`（与 `cluster.js` 现有 `sanitizeConstraints` 的字段对齐）。
-
-#### P3.5.3 ✅ 时间线
-
-- 已实现：运行中租约按 `hardEndAt` 占用设备；没有 `hardEndAt` 的租约视为无限占用（不猜测）；离线机器整体排除。
-
-#### P3.5.4 ✅（规划器）/ 待接入：EASY 预留与回填
-
-- 已实现（纯函数 `planSchedule`）：`mode = greedy | easy | conservative`；`reserveDepth`；回填只允许"在预留开始前必定结束"或"完全不碰预留设备"的请求；`validatePlan` 检查无重叠、无部分签发、无离线机器。
-- 待做（接入 coordinator）：
-  1. `dispatchQueue()` 改为调用 `planSchedule`（模式取 `cluster.planner.mode`）；`grants` 立即签发，`reservations` 写入 `state.reservations`。
-  2. `/v1/acquire` 对有预留的请求返回 `{status:'reserved', reservationId, startAt}`；`/v1/reservations` 只读列表。
-  3. 重新规划的触发点：acquire、release、reapExpired、register / 机器上下线、extend、定时 30 s。
-  4. 预留稳定性：同一请求的新预留开始时间**不得晚于**上一次，除非原因是机器掉线或某租约 `extend`；违反时记 `reservation_slipped` 并计数 `slips`（不变式 I13）。
-  5. 每次签发前在调试模式运行 `validatePlan`，失败则拒绝签发并告警（不变式 I6、I7）。
-- 测试：模拟器 S9（已有）、S10、S11；`npm run sim:gang` 在 5 个种子上 EASY 和保守模式都满足饿死上限。
-
-#### P3.5.5 排空与预准备
-
-- 被预留的机器在 `startAt` 前只接受能按时结束的任务（规划器已保证）。
-- `startAt - prestageLeadMs`（默认 5 分钟）时，coordinator 向持有方推送 `imminent`；Lab 收到后调用 `runtime.prepareLaunch`（新：拆出 worktree、anchor 会话、`prepareRemoteRun` 打包，不占 GPU），缩短签发后的空占时间。
-- 测试：签发到 worker 实际开始的时间在多机任务上 < 60 s（模拟，假 remote-run）。
-
-#### P3.5.6 保守回填与预留老化
-
-- `reserveDepth > 1` 或 `conservative`；对等待超过 `agingAfterMs` 的请求提高排序（防止低优先级永远拿不到预留）。
-- 指标：每个请求的"实际开始 − 第一次预留时间"分布。
-
-#### P3.5.7 显式占卡（可选，默认关闭）
-
-- 请求声明 `holdIdle.allowed=true` 时，coordinator 可以先锁住已空出的卡等待其余部分；占卡期间计"预留空闲 GPU 秒"，记在请求所属项目账上；超过 `maxReservedIdleMs` 全部释放、回到队列。
-- 防死锁：同一时刻只允许一个请求处于占卡状态（每个机器组），占卡请求必须是排序第一。
-- 测试：两个占卡请求互相等待的场景不会死锁（第二个不会进入占卡状态）。
-
-#### P3.5.8 多机故障处理
-
-- 运行中任一机器掉线：coordinator 撤销整个租约（推送 `revoked`），Lab 以 `terminate(kind:'resource_lost')` 结束节点，释放其余机器，立即重新规划。
-- 测试：模拟器 S10。
-
-#### P3.5.9 抢占（`cluster.preemption.enabled`，默认关闭）
-
-- 只对 `preemptible` 的租约；需要 Policy 授权（p0 或经争论协议）；给被抢占方宽限期（默认 120 s）；Lab 实现 `launcher.preempt` → `runtime.terminate(kind:'preempted')`；`checkpointable` 的节点保存检查点后重新排队（节点回到 planned，`attempt` 不增加），否则按失败处理、允许重试。
-- 计入被抢占项目的额度补偿。
-
-#### P3.5.10 Lab 侧
-
-- `node.needs` 扩展 `shapes`；`placementConstraints` 字段；`walltimeMs = timeboxMs`。
-- `resourceWait` 显示预留信息（预计开始、阻塞原因）；UI 节点检查器和 overview 可见。
-- Dispatcher 不因某个节点在等预留而停止派发其他节点（DeterministicStrategy 已经这样做）。
-- 专家通过 `resource_status` 工具看到资源侧事实，可以据此提交"改为单机版本 / 拆分"的意图。
-
-**P3.5 验收**：S9、S10、S11 通过；I6、I7、I13、I14 成立；`cluster.planner.mode=greedy` 时行为与旧版一致。
+**P3 acceptance**: S1, S6, S7, S8 pass; I4, I5, I11, I12, I15 hold; with `dispatch.strategy=legacy-llm` behaviour matches the old version (S14).
 
 ---
 
-### P4 · 专家运行时与导航 API
+### P3.5 · Central resource manager (multi-machine tasks)
 
-#### P4.1 专家注册表
+Background: the existing `planFleetAllocation` already does all-or-nothing atomic allocation, but it only looks at GPUs "free right now", and `dispatchQueue`'s greedy allocation starves multi-machine tasks (K11, confirmed by simulation). This phase turns the coordinator into a four-stage pipeline:
 
-- 文件：`host/experts/registry.js`、`host/experts/builtin.js`。
-- 生命周期：`hire`（创建描述符 + 身份会话 + 空笔记本）、`drain`（不再接新票据，完成当前激活）、`retire`、`handover`（把作用域与未完成票据转给另一个专家，笔记本复制一份只读引用）。
-- 兼容：`config.advisor.reviewers[]` 自动转换为 `legacy-lens` 类型的描述符。
-- 预算账本：每个专家一个令牌桶（`tokensPerHour`），激活结束时按 `usage` 扣减；超预算时票据推迟。
+```
+request ─► ① admission ─► ② ordering (arguable from P7) ─► ③ planning (timeline: reservation + backfill) ─► ④ atomic issuance ─► push
+triggers: request arrival / release / expiry / machines going online or offline / round end / timer fallback (30 s)
+```
 
-#### P4.2 激活执行器
+#### P3.5.1 coordinator internal refactor and log-style persistence (K14)
 
-- 文件：`host/experts/runner.js`。
-- 一次激活：
-  1. 从唤醒队列取票据（遵守 `maxConcurrent` 和预算）。
-  2. `activation.open`：记录 `basisRevision`、`cursorFrom = notebook.lastSeenSeq`、`cursorTo = 当前 maxEventSeq`。
-  3. 组装输入：persona + 职责 + 笔记本 + `dag_diff(cursorFrom..cursorTo)`（有上限，超出部分只给计数）+ 作用域地图（`dag_map` 的前 N 行）+ 预算说明。计算 `inputDigest`。
-  4. 创建会话（按 spike S2 结论）：父会话是专家身份会话，label 为 `sessionLabel({projectId, actorKind:'expert', actorId, activationId})`，挂作用域工具（§7.9）。
-  5. 预算强制：工具调用次数到 `queriesPerActivation` 后导航工具返回 `budget_exhausted`；`wallClockMs` 到期中止激活（`activation/failed`，reason `timeout`）。
-  6. 结束：`activation.close`（usage 来自 `sessionUsage`，`intentIds`，`toolCalls`）；成功时把 `notebook.lastSeenSeq` 推进到 `cursorTo`，失败时不推进（下次重看）。
-- 删除 run 记录里的 `inputSnapshot`（K9）：旧 run 记录保留，新的只有 `activationId`。
-- 测试：一次激活产生完整的三层轨迹；中止时不推进游标；预算耗尽时返回明确错误。
+- Files: new `host/coordinator/state.js`, `host/coordinator/server.js`; `host/cluster.js` keeps the facade and `createClusterAdmin`, and server logic moves into `coordinator/`.
+- Steps:
+  1. State changes become an append-only log `<stateFile>.journal.jsonl` (each line `{seq, at, op, data}`), with a snapshot `<stateFile>` written every 1,000 entries or every 10 minutes; at startup, snapshot + log replay.
+  2. Placement logic in `cluster.js` (`machineCandidateList`, `allocateFromCandidates`, `planFleetAllocation`) becomes calls into `coordinator/gang-planner.js`, **keeping only one placement path** (CLAUDE.md's single-path principle). The preference ordering of `planFleetAllocation` (`prefer`, `preferColocate`) moves into the planner (the planner currently only implements hard constraints and best-fit; add preferences in this step, with tests).
+- Tests: existing `cluster-fleet-selftest` and `placement-selftest` all keep passing; state is consistent after crash replay.
 
-#### P4.3 导航工具
+#### P3.5.2 ✅ Multi-shape and constrained placement
 
-- 文件：`host/experts/nav-tools.js`；全部基于 Projection；按 §7.9 实现。
-- 输出大小上限：每个工具结果 ≤ 8 KB，超出用 `_truncated` 分页。
-- 测试：在 S2 的 5,000 节点项目上，每个工具 p99 < 50 ms。
+- Files: `host/coordinator/gang-planner.js` (`requestShapes`, `placeShape`).
+- Implemented: multiple shapes tried in preference order; constraints `machineIds / excludeMachineIds / machineLabels / gpuModels / colocate`; best-fit (prefer the machine with the fewest free GPUs that still fit, leaving whole machines for multi-machine tasks).
+- To add: `excludeMachineLabels`, `excludeGpuModels`, `prefer`, `preferColocate` (aligned with the fields of the existing `sanitizeConstraints` in `cluster.js`).
 
-#### P4.4 笔记本
+#### P3.5.3 ✅ Timeline
 
-- 文件：`host/experts/notebook.js`；`notebook.patch` mutation；事件 `notebook/updated`（带 diff，便于追溯"专家什么时候形成了什么判断"）。
-- 限制：50 条、16 KB；超限时拒绝并提示专家合并条目。
+- Implemented: running leases occupy devices until `hardEndAt`; leases without `hardEndAt` count as occupying forever (no guessing); offline machines are excluded entirely.
 
-#### P4.5 触发引擎（K8）
+#### P3.5.4 ✅ (planner) / to wire in: EASY reservation and backfill
 
-- 文件：`host/kernel/triggers.js`。
-- 先修 K8：`runtime.onSessionEvent` 对 worker 会话的任何事件更新 `lastActivityAt`（节流：同一节点 30 s 最多写一次，用 `node.update`，事件类型 `node/activity`，**不**进入 UI 活动日志）。
-- 规则（每条规则产生 `trigger/fired` 事件和唤醒票据）：
+- Implemented (pure function `planSchedule`): `mode = greedy | easy | conservative`; `reserveDepth`; backfill only allows requests that "are guaranteed to finish before the reservation starts" or "never touch reserved devices"; `validatePlan` checks no overlaps, no partial issuance, no offline machines.
+- To do (wiring into the coordinator):
+  1. `dispatchQueue()` calls `planSchedule` instead (mode from `cluster.planner.mode`); `grants` are issued immediately, and `reservations` are written to `state.reservations`.
+  2. `/v1/acquire` returns `{status:'reserved', reservationId, startAt}` for requests with a reservation; `/v1/reservations` is a read-only list.
+  3. Re-planning triggers: acquire, release, reapExpired, register / machines going online or offline, extend, every 30 s.
+  4. Reservation stability: a request's new reservation start time **must not be later** than the previous one, unless caused by a machine going offline or a lease `extend`; violations record `reservation_slipped` and increment `slips` (invariant I13).
+  5. Before each issuance run `validatePlan` in debug mode; on failure refuse issuance and alert (invariants I6, I7).
+- Tests: simulator S9 (exists), S10, S11; `npm run sim:gang` meets the starvation bound in both EASY and conservative modes over 5 seeds.
 
-  | 规则 | 条件 | 唤醒 |
+#### P3.5.5 Draining and pre-staging
+
+- Reserved machines only accept tasks that can finish in time before `startAt` (guaranteed by the planner).
+- At `startAt - prestageLeadMs` (default 5 minutes), the coordinator pushes `imminent` to the holder; on receipt the Lab calls `runtime.prepareLaunch` (new: splits out worktree, anchor session and `prepareRemoteRun` packaging, without using GPUs), shortening idle time after issuance.
+- Tests: time from issuance to the worker actually starting < 60 s for multi-machine tasks (simulated, fake remote-run).
+
+#### P3.5.6 Conservative backfill and reservation aging
+
+- `reserveDepth > 1` or `conservative`; raise the ordering of requests waiting longer than `agingAfterMs` (preventing low priority from never getting a reservation).
+- Metric: distribution of "actual start − first reservation time" per request.
+
+#### P3.5.7 Explicit GPU holding (optional, off by default)
+
+- When a request declares `holdIdle.allowed=true`, the coordinator may lock GPUs that have already freed up while waiting for the rest; while held, "reserved idle GPU-seconds" are counted against the request's project; beyond `maxReservedIdleMs` everything is released and the request goes back to the queue.
+- Deadlock prevention: only one request may be in the holding state at a time (per machine group), and the holding request must be first in order.
+- Tests: two holding requests waiting on each other don't deadlock (the second never enters the holding state).
+
+#### P3.5.8 Multi-machine failure handling
+
+- If any machine goes offline during a run: the coordinator revokes the whole lease (pushes `revoked`), the Lab ends the node with `terminate(kind:'resource_lost')`, releases the other machines, and re-plans immediately.
+- Tests: simulator S10.
+
+#### P3.5.9 Preemption (`cluster.preemption.enabled`, off by default)
+
+- Only for `preemptible` leases; needs Policy authorization (p0 or via the argument protocol); the preempted side gets a grace period (default 120 s); the Lab implements `launcher.preempt` → `runtime.terminate(kind:'preempted')`; `checkpointable` nodes save a checkpoint and requeue (the node goes back to planned without incrementing `attempt`), otherwise handled as a failure with retry allowed.
+- Counted toward credit compensation for the preempted project.
+
+#### P3.5.10 Lab side
+
+- `node.needs` gains `shapes`; a `placementConstraints` field; `walltimeMs = timeboxMs`.
+- `resourceWait` shows reservation info (expected start, blocking reason); visible in the UI node inspector and overview.
+- The Dispatcher doesn't stop dispatching other nodes just because one node is waiting on a reservation (DeterministicStrategy already works this way).
+- Experts see resource-side facts through the `resource_status` tool, and can submit intents like "switch to a single-machine version / split" based on them.
+
+**P3.5 acceptance**: S9, S10, S11 pass; I6, I7, I13, I14 hold; with `cluster.planner.mode=greedy` behaviour matches the old version.
+
+---
+
+### P4 · Expert runtime and navigation API
+
+#### P4.1 Expert registry
+
+- Files: `host/experts/registry.js`, `host/experts/builtin.js`.
+- Lifecycle: `hire` (create descriptor + identity session + empty notebook), `drain` (accept no new tickets, finish current activations), `retire`, `handover` (transfer the scope and unfinished tickets to another expert, with a read-only reference copy of the notebook).
+- Compatibility: `config.advisor.reviewers[]` is converted automatically into descriptors of type `legacy-lens`.
+- Budget ledger: one token bucket per expert (`tokensPerHour`), debited by `usage` at the end of each activation; tickets are deferred when over budget.
+
+#### P4.2 Activation executor
+
+- Files: `host/experts/runner.js`.
+- One activation:
+  1. Take a ticket from the wake queue (respecting `maxConcurrent` and budget).
+  2. `activation.open`: record `basisRevision`, `cursorFrom = notebook.lastSeenSeq`, `cursorTo = current maxEventSeq`.
+  3. Assemble input: persona + duties + notebook + `dag_diff(cursorFrom..cursorTo)` (capped, with only a count beyond the cap) + scope map (the first N rows of `dag_map`) + budget notes. Compute `inputDigest`.
+  4. Create the session (per spike S2's conclusion): the parent is the expert's identity session, the label is `sessionLabel({projectId, actorKind:'expert', actorId, activationId})`, with scoped tools mounted (§7.9).
+  5. Budget enforcement: after `queriesPerActivation` tool calls, navigation tools return `budget_exhausted`; when `wallClockMs` expires the activation is aborted (`activation/failed`, reason `timeout`).
+  6. End: `activation.close` (usage from `sessionUsage`, `intentIds`, `toolCalls`); on success advance `notebook.lastSeenSeq` to `cursorTo`, on failure don't advance (look again next time).
+- Remove `inputSnapshot` from run records (K9): old run records are kept, new ones only have an `activationId`.
+- Tests: one activation produces a complete three-layer trajectory; the cursor doesn't advance on abort; budget exhaustion returns a clear error.
+
+#### P4.3 Navigation tools
+
+- Files: `host/experts/nav-tools.js`; all based on the Projection; implemented per §7.9.
+- Output size cap: each tool result ≤ 8 KB, paged with `_truncated` beyond that.
+- Tests: on S2's 5,000-node project, each tool p99 < 50 ms.
+
+#### P4.4 Notebooks
+
+- Files: `host/experts/notebook.js`; `notebook.patch` mutation; event `notebook/updated` (with a diff, to trace "when the expert formed which judgment").
+- Limits: 50 entries, 16 KB; over the limit it's rejected with a hint for the expert to merge entries.
+
+#### P4.5 Trigger engine (K8)
+
+- Files: `host/kernel/triggers.js`.
+- Fix K8 first: `runtime.onSessionEvent` updates `lastActivityAt` on any event of a worker session (throttled: at most once per 30 s per node, via `node.update`, event type `node/activity`, **not** shown in the UI activity log).
+- Rules (each rule produces a `trigger/fired` event and a wake ticket):
+
+  | Rule | Condition | Wakes |
   |---|---|---|
-  | `lowWater` | 可运行节点的 timebox 总和 < 规划延迟 p90 × 安全系数（默认 1.5），且没有规划中的激活 | 负责相关分区的 explorer |
-  | `nodeTerminal` | 作用域内节点完成 / 失败 | 该分区 explorer（去抖 60 s，合并） |
-  | `stall` | running 节点 `lastActivityAt` 超过阈值 | postmortem（或 explorer） |
-  | `coverage` | 已完成且未被审查的叶子超过 N 分钟没有 review claim | 该分区 explorer |
-  | `duplicateCandidates` | 新增 LSH 候选对 ≥ K，或距上次 curator 激活超过最大间隔 | curator |
-  | `predictionError` | 节点完成后 `expected` 与实际偏差超过阈值 | 提案专家（复盘票据） |
-  | `escalation` | 意图带合法 reasonCode 的 `escalate` | arbiter |
-  | `interval` | 兼容旧 cycle | legacy-lens 专家 |
-  | `humanAsk` | UI 中人类 @ 某专家 | 该专家 |
+  | `lowWater` | Sum of runnable nodes' timeboxes < planning latency p90 × safety factor (default 1.5), and no planning activation in progress | Explorers responsible for the relevant partitions |
+  | `nodeTerminal` | A node in scope completes / fails | That partition's explorer (debounced 60 s, merged) |
+  | `stall` | A running node's `lastActivityAt` exceeds the threshold | postmortem (or explorer) |
+  | `coverage` | A completed, unreviewed leaf has had no review claim for more than N minutes | That partition's explorer |
+  | `duplicateCandidates` | New LSH candidate pairs ≥ K, or more than the max interval since the last curator activation | curator |
+  | `predictionError` | After a node completes, the deviation between `expected` and actual exceeds a threshold | The proposing expert (retrospective ticket) |
+  | `escalation` | An `escalate` intent with a valid reasonCode | arbiter |
+  | `interval` | Compatibility with the old cycle | legacy-lens experts |
+  | `humanAsk` | A human @-mentions an expert in the UI | That expert |
 
-- 合并与去抖：同一专家的排队票据合并理由；风暴（8 个节点同时完成）只产生 1 个票据。
-- 探索深度与空余度成反比（Q7）：`backlogDepth > 4` 时 `queriesPerActivation = 6`，否则 1；`wallClockMs` 同理。
-- 测试：S4（完成风暴）只产生 1 次激活；低水位在队列耗尽前触发。
+- Merging and debouncing: queued tickets for the same expert merge their reasons; a storm (8 nodes completing at once) produces only 1 ticket.
+- Exploration depth is inversely proportional to slack (Q7): with `backlogDepth > 4`, `queriesPerActivation = 6`, otherwise 1; `wallClockMs` likewise.
+- Tests: S4 (completion storm) produces only 1 activation; low water triggers before the queue runs dry.
 
-#### P4.6 兼容层与 K7 修复
+#### P4.6 Compatibility layer and the K7 fix
 
-- `experts.mode = legacy-cycle`：原 advisor 评审团的每个 lens 成为一个 `legacy-lens` 专家（scope 全图，trigger `interval`），产出转换为 `create` 意图；行为与旧 cycle 等价（S14）。
-- K7：删除提示里的 "prefer 1"；上限改为**每个专家**的 `maxProposalsPerActivation`，而不是整个评审团共用；GPU 空闲且没有新叶子时由 `lowWater` 触发规划。
-- K16：删除 `snapshot.reportSummary`。K17：`createChild` 记录 `createdBy = {actor, activationId}`。
-- 测试：S14 遗留对等；S1 中并发度（时间加权平均）相对基线提升。
+- `experts.mode = legacy-cycle`: each lens of the old advisor review panel becomes a `legacy-lens` expert (scope the whole graph, trigger `interval`), and its output is converted into `create` intents; behaviour is equivalent to the old cycle (S14).
+- K7: remove "prefer 1" from the prompt; the cap becomes `maxProposalsPerActivation` **per expert** instead of shared by the whole review panel; when GPUs are idle and there are no new leaves, `lowWater` triggers planning.
+- K16: delete `snapshot.reportSummary`. K17: `createChild` records `createdBy = {actor, activationId}`.
+- Tests: S14 legacy parity; concurrency in S1 (time-weighted average) improves over the baseline.
 
-#### P4.7 GC → postmortem 专家（K15）
+#### P4.7 GC → postmortem expert (K15)
 
-- 原 `gc.js` 改为 `postmortem` 类型专家，由 `nodeTerminal`（失败 / 超时）和 `stall` 触发；输出意图（`ledger`、重试建议、清理建议）。
-- 修 `presets.patch.yml`：删除不存在的 `lab_cleanup` 引用，改为 postmortem 的作用域工具。
+- The old `gc.js` becomes a `postmortem`-type expert, triggered by `nodeTerminal` (failure / timeout) and `stall`; it outputs intents (`ledger`, retry suggestions, cleanup suggestions).
+- Fix `presets.patch.yml`: remove the reference to the nonexistent `lab_cleanup`, replacing it with the postmortem's scoped tools.
 
-#### P4.8 agent 型派发策略复用运行时
+#### P4.8 Agent-type dispatch strategies reuse the runtime
 
-- `LegacyLlmStrategy` 和将来的 agent 策略用同一个 runner：身份会话 `dispatcher:<strategyId>`，每次决策一个激活子会话；工具：`dispatch_view`、`resource_status`、`submit_decision`（经安全包络）。
+- `LegacyLlmStrategy` and future agent strategies use the same runner: identity session `dispatcher:<strategyId>`, one activation child session per decision; tools: `dispatch_view`, `resource_status`, `submit_decision` (via the safety envelope).
 
-#### P4.9 Codex 轨迹收敛（K10）
+#### P4.9 Converging Codex trajectories (K10)
 
-- 按 spike S3 结论：能创建 DSH 会话 → 把 `ExecutionLog` 镜像成 DSH 会话，`TraceRef` 只剩 `dsh-session`；不能 → 保留 `execution-log` 类型的 `TraceRef`，并在 activation 记录里登记，`trace_explain` 两种都能展示。
+- Per spike S3's conclusion: if DSH sessions can be created → mirror `ExecutionLog` into DSH sessions, leaving only `dsh-session` in `TraceRef`; if not → keep the `execution-log` type of `TraceRef`, registered in the activation record, with `trace_explain` able to show both.
 
-#### P4.10 trace_explain 全覆盖
+#### P4.10 Full trace_explain coverage
 
-- 测试：对模拟器中随机抽取的 100 个 `node/started` 事件，`trace_explain` 都能回溯到触发事件，且链上每个 LLM 环节都有 `sessionId`（不变式 I9、I10）。
+- Tests: for 100 randomly sampled `node/started` events in the simulator, `trace_explain` can walk back to the trigger event, and every LLM step on the chain has a `sessionId` (invariants I9, I10).
 
-**P4 验收**：S1、S3、S4、S14 通过；I9、I10 成立；单次激活输入 token 相对旧 advisor 快照下降（记录对比）；`legacy` actor 计数为 0。
+**P4 acceptance**: S1, S3, S4, S14 pass; I9, I10 hold; single-activation input tokens drop relative to the old advisor snapshot (comparison recorded); the `legacy` actor count is 0.
 
 ---
 
-### P5 · 意图流水线、分区与组织
+### P5 · Intent pipeline, partitioning and organization
 
-#### P5.1 IntentLog 与审查租约
+#### P5.1 IntentLog and review leases
 
-- 文件：`host/kernel/intents.js`。
-- 流水线（串行，每项目一个队列）：Policy → 陈旧判定（basis 落后且目标已变 → `rejected:stale`，并给提交者发唤醒票据"重读后重判"）→ Verifier（P6 前为空实现）→ 冲突矩阵（P5.2）→ commit → `intent/applied`。
-- 意图 TTL 到期 → `intent/expired`；专家可撤回 → `intent/withdrawn`。
-- 审查租约（claim）：`claim.acquire {nodeId, intent:'review'|'propose', ttlMs ≤ 10 min}`；同一节点同时只有一个 review claim；TTL 到期自动释放（代码，不经 agent）。
+- Files: `host/kernel/intents.js`.
+- Pipeline (serial, one queue per project): Policy → staleness check (basis behind and the target has changed → `rejected:stale`, plus a wake ticket to the submitter to "reread and rejudge") → Verifier (an empty implementation before P6) → conflict matrix (P5.2) → commit → `intent/applied`.
+- Intent TTL expiry → `intent/expired`; experts can withdraw → `intent/withdrawn`.
+- Review leases (claims): `claim.acquire {nodeId, intent:'review'|'propose', ttlMs ≤ 10 min}`; only one review claim per node at a time; released automatically on TTL expiry (by code, not an agent).
 
-#### P5.2 冲突矩阵（Q12，写成代码）
+#### P5.2 Conflict matrix (Q12, written as code)
 
-文件：`host/kernel/conflicts.js`。
+Files: `host/kernel/conflicts.js`.
 
-| # | 冲突 | 规则 |
+| # | Conflict | Rule |
 |---|---|---|
-| 1 | create 与 defer（同父） | 在 X 上成功建子节点 = 投票"X 还活着"，X 上 pending 的 defer 提名自动撤回（`nomination/withdrawn {reason:'child_created'}`）。投票计权：子节点通过查重、专家预算未超才计；同一专家对同一节点只算一票（C8） |
-| 2 | defer 已生效后建子节点 | 拒绝，返回"父节点已 deferred，需要 `resurrect`（带理由）" |
-| 3 | defer 与 start | 单写者串行，先到先赢；已启动的不能 defer，转为 cancel 建议（L3） |
-| 4 | create 与 create（同父） | 先到者的 claim 可见；同父同 `promptHash` 拒绝；语义重复留给 curator |
-| 5 | defer 与 defer（同节点） | 幂等合并，保留最早的理由 |
-| 6 | claim 过期 | TTL 自动释放 |
-| 7 | defer / restore 反复 | 同节点超过 2 次 → 强制升级到 arbiter |
-| 8 | 新子节点后的保护期 | 节点有新子节点后 10 分钟内不可被 defer |
+| 1 | create vs defer (same parent) | Successfully creating a child on X = a vote that "X is still alive", and pending defer nominations on X are withdrawn automatically (`nomination/withdrawn {reason:'child_created'}`). Vote weighting: a child counts only if it passes dedup and the expert's budget isn't exceeded; one expert counts only one vote per node (C8) |
+| 2 | Creating a child after a defer took effect | Rejected, returning "the parent is deferred and needs `resurrect` (with a reason)" |
+| 3 | defer vs start | Single writer, serial, first come first served; started nodes can't be deferred, which becomes a cancel suggestion (L3) |
+| 4 | create vs create (same parent) | The first arrival's claim is visible; same parent with the same `promptHash` is rejected; semantic duplicates are left to the curator |
+| 5 | defer vs defer (same node) | Idempotent merge, keeping the earliest reason |
+| 6 | Claim expiry | Released automatically on TTL |
+| 7 | Repeated defer / restore | More than 2 times on the same node → forced escalation to the arbiter |
+| 8 | Protection period after a new child | A node can't be deferred within 10 minutes of getting a new child |
 
-- 测试：每条规则一个场景测试；S3 中无死锁、无反复抖动。
+- Tests: one scenario test per rule; no deadlock or repeated flapping in S3.
 
-#### P5.3 优先级类别、deferred 与归档
+#### P5.3 Priority classes, deferred and archiving
 
-- `deferred` 是 priority class（B6），只有 planned 节点可以被 defer（B7，无级联）。
-- deferred 超过 `deferredTtl`（默认 7 天）→ `node.archive`（`archivedAt`），从 Projection 热索引移出，地图上只显示聚合计数；`maxNodes` 只统计热节点，另设 `maxDeferred` 与归档配额（C1）。
-- `restore` / `resurrect` 意图恢复。
+- `deferred` is a priority class (B6), and only planned nodes can be deferred (B7, no cascading).
+- deferred beyond `deferredTtl` (default 7 days) → `node.archive` (`archivedAt`), moved out of the Projection's hot index, with only aggregate counts shown on the map; `maxNodes` only counts hot nodes, with a separate `maxDeferred` and archive quota (C1).
+- Restored by `restore` / `resurrect` intents.
 
-#### P5.4 标签与相似度召回
+#### P5.4 Tags and similarity recall
 
-- 文件：`host/experts/similarity.js`。
-- 节点 `tags {hypothesis, lever, variant}`（B18）由提案专家填写；Projection 建 tag 精确索引。
-- prompt shingle（5 个 token）MinHash（64 个哈希，16 band × 4 行）LSH，增量维护在 Projection 中；`similarCandidates(nodeId)` 返回 Jaccard 估计值 ≥ 0.6 的候选。
-- 验收：在人工标注的 30 组样本上记录精度 / 召回（附录 A.6 方法）；5,000 节点上新增节点的召回 < 5 ms。
+- Files: `host/experts/similarity.js`.
+- Node `tags {hypothesis, lever, variant}` (B18) are filled in by the proposing expert; the Projection builds an exact tag index.
+- Prompt shingle (5 tokens) MinHash (64 hashes, 16 bands × 4 rows) LSH, maintained incrementally in the Projection; `similarCandidates(nodeId)` returns candidates with an estimated Jaccard ≥ 0.6.
+- Acceptance: record precision / recall on 30 manually labelled sample groups (method in Appendix A.6); recall for new nodes < 5 ms at 5,000 nodes.
 
-#### P5.5 分区器
+#### P5.5 Partitioner
 
-- 文件：`host/experts/partitioner.js`。
-- 分支 = 根节点的子树（或被标记为分支根的节点子树）；按活跃叶子数把分支分给 explorer；负载比超过 1.5 时再平衡（`expert/handover` 事件）；新分支自动分配；专家 retire 时其分支转交。
-- 可选 lead 专家：负责一组分区之间的预算分配（输出 `set_priority:scope-group` 意图）。
+- Files: `host/experts/partitioner.js`.
+- Branch = the subtree of a root node (or of a node marked as a branch root); branches are assigned to explorers by number of active leaves; rebalanced when the load ratio exceeds 1.5 (`expert/handover` event); new branches assigned automatically; an expert's branches are handed over when it retires.
+- Optional lead expert: responsible for budget allocation across a group of partitions (outputs `set_priority:scope-group` intents).
 
 #### P5.6 Curator
 
-- 单例，只读 + 只提名（B19）。候选来自 tag 索引与 LSH。
-- 约束：年轻节点（< 10 分钟）不提名；单次激活最多 5 个提名；有 pending claim 或正在审查的节点不提名；`falseCloseRate > 20%`（被撤回或被复活的提名比例，Wilson 下界）→ 熔断降权并升级。
-- 按状态区别处理：planned → defer；completed → `mark_redundant`（`redundantOf`）；running → 只能提 cancel 建议（L3）。
+- Singleton, read-only + nominate-only (B19). Candidates come from the tag index and LSH.
+- Constraints: young nodes (< 10 minutes) aren't nominated; at most 5 nominations per activation; nodes with a pending claim or under review aren't nominated; `falseCloseRate > 20%` (share of nominations withdrawn or resurrected, Wilson lower bound) → circuit breaker reduces weight and escalates.
+- Handled by status: planned → defer; completed → `mark_redundant` (`redundantOf`); running → can only make a cancel suggestion (L3).
 
 #### P5.7 Arbiter
 
-- 只接收触发码路由过来的例外；其他专家看不到它，不能"找它批准"（C2）。
-- 乐观提交 + 否决窗口（默认 10 分钟）：L2 跨分区动作先生效，arbiter 可在窗口内否决（补偿 commit）。
-- 每个专家每个 epoch 有升级配额；监控升级率（升级数 / 意图数），超过阈值告警并收紧触发码。
+- Only receives exceptions routed by trigger codes; other experts can't see it and can't "go to it for approval" (C2).
+- Optimistic commit + veto window (default 10 minutes): L2 cross-partition actions take effect first, and the arbiter can veto within the window (compensating commit).
+- Each expert has an escalation quota per epoch; monitor the escalation rate (escalations / intents), alerting and tightening trigger codes above a threshold.
 
-#### P5.8 专家库 UI
+#### P5.8 Expert library UI
 
-- 在职列表、描述符、预算消耗、绩效（P6.5）、hire / drain / retire 操作（L2，人类）。
+- Active list, descriptors, budget consumption, performance (P6.5), hire / drain / retire actions (L2, humans).
 
-**P5 验收**：S3、S13 通过；冲突矩阵测试全部通过；重复率指标可见。
+**P5 acceptance**: S3, S13 pass; all conflict matrix tests pass; the duplicate rate metric is visible.
 
 ---
 
-### P6 · 校验与纠偏
+### P6 · Verification and correction
 
 #### P6.1 Verifier
 
-- 谓词库：`exists(nodeId)`、`status(nodeId) = X`、`metric(nodeId, name) op value`、`report_has(nodeId, field)`、`report_contains(nodeId, field, text)`、`ledger(hypothesisId) = state`、`child_count(nodeId) op n`。
-- 提交时同步校验；无法表达为谓词的 claim 标记 `infer`，允许提交但不计入证据（C6）。
-- 按不可逆等级要求最少的已验证证据（B27）：L2 ≥ 1，L3 ≥ 2。
-- `citationErrorRate` 用 Wilson 下界，并按"已验证证据数"加权，防止"少给 claim"刷低分母（C7）。
+- Predicate library: `exists(nodeId)`, `status(nodeId) = X`, `metric(nodeId, name) op value`, `report_has(nodeId, field)`, `report_contains(nodeId, field, text)`, `ledger(hypothesisId) = state`, `child_count(nodeId) op n`.
+- Verified synchronously at submission; claims that can't be expressed as predicates are marked `infer`, allowed to submit but not counted as evidence (C6).
+- Minimum verified evidence required by irreversibility level (B27): L2 ≥ 1, L3 ≥ 2.
+- `citationErrorRate` uses the Wilson lower bound, weighted by "number of verified pieces of evidence", to prevent driving down the denominator by "making fewer claims" (C7).
 
-#### P6.2 台账（ledger）
+#### P6.2 Ledger
 
-- 假设台账 `{hypothesisId, statement, state: open|supported|ruledOut, evidence[], updatedBy}`；只能通过 `ledger` 意图修改，且必须带证据。
+- Hypothesis ledger `{hypothesisId, statement, state: open|supported|ruledOut, evidence[], updatedBy}`; can only be changed via `ledger` intents, which must carry evidence.
 
-#### P6.3 预测误差复盘
+#### P6.3 Prediction-error retrospective
 
-- 提案时填 `expected {metric, direction, magnitude}`；节点完成后比较；偏差超阈值生成复盘票据给提案专家；结果计入专家校准度。
+- Fill in `expected {metric, direction, magnitude}` when proposing; compare after the node completes; a deviation over the threshold generates a retrospective ticket to the proposing expert; the result counts toward the expert's calibration.
 
-#### P6.4 争议（dispute）
+#### P6.4 Disputes
 
-- 表 `disputes`（Q13 的结构）；类型 → 裁决者映射（陈旧 → 代码；事实 → 代码查台账，再到 arbiter；资源量 → CFS；资源质 / 价值 → arbiter 或人；优先级倒挂 → 人）；超时默认"保持现状"；已裁决后申诉必须带新证据；每个 dispute 消耗预算并计入绩效。
+- Table `disputes` (structure from Q13); type → adjudicator mapping (staleness → code; facts → code checks the ledger, then the arbiter; resource quantity → CFS; resource quality / value → arbiter or human; priority inversion → human); timeout defaults to "keep the status quo"; appeals after a ruling must bring new evidence; each dispute consumes budget and counts toward performance.
 
-#### P6.5 专家绩效
+#### P6.5 Expert performance
 
-- 不看采纳率（C13），看：归因到该专家的最佳指标提升、台账确认 / 否定条数、预测校准度、被判重复率（`dupRateByExpert`）、`disputesRaised` 与 `disputesWon`。
-- 轮换：同一专家在同一分区超过 N 天 → 确定性轮换。
+- Not acceptance rate (C13), but: best metric improvement attributed to the expert, ledger confirmations / refutations, prediction calibration, judged-duplicate rate (`dupRateByExpert`), `disputesRaised` and `disputesWon`.
+- Rotation: the same expert in the same partition for more than N days → deterministic rotation.
 
 #### P6.6 headline
 
-- 报告 schema 新增 `headline`（≤ 300 字符），`summary` 不截断（D16）；导航工具的索引行用 `headline`。
+- The report schema adds `headline` (≤ 300 chars), and `summary` is not truncated (D16); index rows of navigation tools use `headline`.
 
-**P6 验收**：谓词校验覆盖率（已验证 claim / 全部 claim）可统计；争议有超时默认；绩效面板可读。
-
----
-
-### P7 · 签发前争论与跨机器派发
-
-前提：P3.5 已上线，`contest.mode=off` 下系统完整可用。本阶段每一步先在 `shadow` 模式下验证：轮次照开、协议照算，但仍按默认规则签发，记录两者差异。
-
-#### P7.1 轮次状态机与硬规则校验器（确定性）
-
-- 文件：`host/coordinator/rounds.js`；轮次日志单独追加写 `rounds/<roundId>.jsonl`。
-- 只在争用时开轮次：同一资源集合上需求超过供给，或有请求在等"即将释放"的卡；否则立即签发。
-- 默认方案 = 规划器在当前顺序下的结果；deadline 到期或协议无效 → 采用默认方案。
-- 硬规则：
-  1. 不超发（含按时间预留的部分）；
-  2. 每一方只能处置自己的请求；
-  3. consensus 模式下所有受影响方签字（带 `holderId` 认证）；
-  4. p0 保底；任何请求等待超过上限即强制服务；
-  5. 争论窗口 = min(绝对上限, 预计作业时长 × 比例)；
-  6. 协议中的 `maxDurationMs` 写进租约 `hardEndAt`；
-  7. 额度记账；
-  8. **空闲浪费上限**：协议导致的 `idleGpuHours` 不超过阈值；
-  9. **预留不可反复推后**：同一预留最多被推后 N 次。
-- 新接口：`/v1/acquire` 返回 `contested`；`GET /v1/rounds/:id`；`POST /v1/rounds/:id/messages`；`POST /v1/rounds/:id/agreement`；`GET /v1/rounds/watch?after=`。
-
-#### P7.2 推演工具 `round_simulate`
-
-- 基于 `planSchedule`（`preordered: true`）：输入一个提案（顺序、notBefore、形状让步、占卡），输出每个请求的预计开始 / 结束、相对默认方案的延迟、`idleGpuHours`、违反的硬规则。
-- 协议提交后，coordinator 用同一个推演器再算一遍作为校验的一部分。
-
-#### P7.3 consensus 模式与 agent 型策略
-
-- 文件：`host/dispatch/agent-strategy-base.js`。
-- 工具：`round_read`、`round_post`、`round_simulate`、`round_sign`。
-- 消息：`claim {requestId, urgency{deadlineAt, waitingMs, humanP0}, justification, evidence[traceRef], bid{credits}}`、`offer {proposal}`、`counter`、`concede`、`agree`。
-- 可争论：顺序与 `notBefore`、最长占用、部分满足、跨轮次交换、显式占卡与时长、时间片、抢占、形状让步。**具体设备不可争论**。
-- 每次争论是 `dispatcher:<id>` 身份会话下的一个激活子会话（P4.8），全程可追溯。
-
-#### P7.4 额度与履约统计
-
-- 文件：`host/coordinator/credits.js`。项目级额度按速率补充；出价扣减；履约统计（声称紧急的请求实际多久开始用卡、协议承诺的释放是否兑现）影响补充速率，调解者可见。
-
-#### P7.5 mediated 模式
-
-- coordinator 侧中立调解 LLM（挂在 coordinator 所在 DSH 实例上），给出分配方案，同样经过硬规则校验。
-
-#### P7.6 peer broker（跨信任域）
-
-- `peer:<machine>` broker：对端 coordinator 签发租约，本端只认租约；线上协议参考 A2A（agent card + task 生命周期）；预留带 TTL；`budget.maxCommitGpuHours` 封顶。先在 shadow 模式评估。
-
-**P7 验收**：S12 通过；shadow 模式下记录"协议方案 vs 默认方案"的差异分布；开启 consensus 后 I6、I7、I14 依然成立；无人回应的轮次在 deadline 后按默认签发。
+**P6 acceptance**: predicate verification coverage (verified claims / all claims) is measurable; disputes have timeout defaults; the performance panel is readable.
 
 ---
 
-## 11. 测试、模拟器与不变式
+### P7 · Pre-issuance argument and cross-machine dispatch
 
-### 11.1 测试层次
+Prerequisite: P3.5 is live, and the system is fully usable with `contest.mode=off`. Each step of this phase is first validated in `shadow` mode: rounds still open and protocols still compute, but issuance still follows the default rules, with the differences recorded.
 
-| 层次 | 位置 | 运行 |
+#### P7.1 Round state machine and hard-rule validator (deterministic)
+
+- Files: `host/coordinator/rounds.js`; round logs are appended separately to `rounds/<roundId>.jsonl`.
+- Rounds open only under contention: demand exceeds supply on the same resource set, or a request is waiting for GPUs "about to be released"; otherwise issue immediately.
+- Default plan = the planner's result in the current order; when the deadline expires or the agreement is invalid → adopt the default plan.
+- Hard rules:
+  1. No over-issuance (including time-reserved parts);
+  2. Each party can only dispose of its own requests;
+  3. In consensus mode all affected parties sign (authenticated with `holderId`);
+  4. p0 floor; any request waiting beyond the cap is served forcibly;
+  5. Argument window = min(absolute cap, expected job duration × ratio);
+  6. The agreement's `maxDurationMs` is written into the lease's `hardEndAt`;
+  7. Credit accounting;
+  8. **Idle waste cap**: `idleGpuHours` caused by the agreement don't exceed a threshold;
+  9. **Reservations can't be pushed back repeatedly**: the same reservation can be pushed back at most N times.
+- New interfaces: `/v1/acquire` returns `contested`; `GET /v1/rounds/:id`; `POST /v1/rounds/:id/messages`; `POST /v1/rounds/:id/agreement`; `GET /v1/rounds/watch?after=`.
+
+#### P7.2 Projection tool `round_simulate`
+
+- Based on `planSchedule` (`preordered: true`): input a proposal (order, notBefore, shape concessions, GPU holding), output each request's expected start / end, delay relative to the default plan, `idleGpuHours`, and violated hard rules.
+- After an agreement is submitted, the coordinator recomputes it with the same projector as part of validation.
+
+#### P7.3 consensus mode and agent-type strategies
+
+- Files: `host/dispatch/agent-strategy-base.js`.
+- Tools: `round_read`, `round_post`, `round_simulate`, `round_sign`.
+- Messages: `claim {requestId, urgency{deadlineAt, waitingMs, humanP0}, justification, evidence[traceRef], bid{credits}}`, `offer {proposal}`, `counter`, `concede`, `agree`.
+- Arguable: order and `notBefore`, maximum occupancy, partial satisfaction, cross-round trades, explicit GPU holding and its duration, time slicing, preemption, shape concessions. **Specific devices are not arguable**.
+- Each argument is an activation child session under the `dispatcher:<id>` identity session (P4.8), traceable throughout.
+
+#### P7.4 Credits and fulfilment statistics
+
+- Files: `host/coordinator/credits.js`. Project-level credits replenish at a rate; bids deduct; fulfilment statistics (how soon requests claiming urgency actually started using GPUs, whether releases promised in agreements were honoured) affect the replenish rate and are visible to the mediator.
+
+#### P7.5 mediated mode
+
+- A neutral mediating LLM on the coordinator side (hosted on the DSH instance running the coordinator) proposes an allocation, which also passes hard-rule validation.
+
+#### P7.6 peer broker (across trust domains)
+
+- `peer:<machine>` broker: the remote coordinator issues leases, and the local side only recognizes leases; the wire protocol takes A2A as a reference (agent card + task lifecycle); reservations carry TTLs; capped by `budget.maxCommitGpuHours`. Evaluated first in shadow mode.
+
+**P7 acceptance**: S12 passes; shadow mode records the distribution of differences "agreement plan vs default plan"; I6, I7, I14 still hold after consensus is enabled; rounds with no responses issue by default after the deadline.
+
+---
+
+## 11. Tests, simulator and invariants
+
+### 11.1 Test layers
+
+| Layer | Location | Run |
 |---|---|---|
-| 单元 / 组件自测 | `scripts/*-selftest.mjs` | `npm test`（每次提交） |
-| 模拟场景 | `scripts/sim/scenarios/*.mjs` | `node scripts/sim/run.mjs --scenario <name> --seed <n>`（每个 WP 完成时跑相关场景，每阶段验收时跑全部 × 5 个种子） |
-| 遗留对等 | S14 | 每个迁移类 WP |
-| 真实环境冒烟 | 开发用 DSH Host | 每阶段验收（只读项目副本） |
+| Unit / component self-tests | `scripts/*-selftest.mjs` | `npm test` (every commit) |
+| Simulation scenarios | `scripts/sim/scenarios/*.mjs` | `node scripts/sim/run.mjs --scenario <name> --seed <n>` (run the relevant scenarios when each WP completes, and all × 5 seeds at each phase acceptance) |
+| Legacy parity | S14 | Every migration-type WP |
+| Real-environment smoke | Dev DSH Host | Every phase acceptance (read-only project copy) |
 
-### 11.2 场景目录
+### 11.2 Scenario catalog
 
-| # | 场景 | 主要检查 | 实现阶段 |
+| # | Scenario | Main checks | Phase implemented |
 |---|---|---|---|
-| S1 | 稳态：200 节点、4 GPU、3 个专家 | 并发度、GPU 空洞、启动延迟 | P0 |
-| S2 | 规模：10 个项目 × 5,000 节点 | commit 延迟、投影内存、tick CPU、导航工具延迟 | P0 |
-| S3 | 30 个并发专家提案（含 20% 重复） | 陈旧率、冲突规则、无抖动 | P5 |
-| S4 | 完成风暴：8 个节点同一秒完成 | 唤醒合并、只有 1 次激活 | P4 |
-| S5 | 随机崩溃点（每次写入后都可能崩溃） | `recover` 后 I1–I3、I8 | P0 / P1 |
-| S6 | 运行中租约丢失 | 节点终止、租约释放、重新派发 | P0 / P3 |
-| S7 | 慢 agent 策略（从不决定） | 回退生效、GPU 不空转 | P3 |
-| S8 | 恶意策略（伪造 / 重用租约） | 安全包络全部拒绝 | P3 |
-| S9 | 多机任务饿死（已实现 `gang-starvation.mjs`） | 饿死上限、利用率 | P3.5 |
-| S10 | 多机任务运行中机器掉线 | 整体撤销、释放、重新规划 | P3.5 |
-| S11 | 任务提前结束 | 预留只提前不推后 | P3.5 |
-| S12 | 两个 Lab 争卡：一方不回应、协议超发、拖到 deadline | 硬规则、默认回退 | P7 |
-| S13 | curator 误杀爆发 | 熔断、降权、升级 | P5 |
-| S14 | 遗留对等：脚本化 LLM 输出下，新旧路径事件类型序列一致 | G10 | P1 起 |
+| S1 | Steady state: 200 nodes, 4 GPUs, 3 experts | Concurrency, GPU gaps, start latency | P0 |
+| S2 | Scale: 10 projects × 5,000 nodes | commit latency, projection memory, tick CPU, navigation tool latency | P0 |
+| S3 | 30 concurrent expert proposals (20% duplicates) | Staleness rate, conflict rules, no flapping | P5 |
+| S4 | Completion storm: 8 nodes complete in the same second | Wake merging, only 1 activation | P4 |
+| S5 | Random crash points (a crash can happen after any write) | I1–I3, I8 after `recover` | P0 / P1 |
+| S6 | Lease lost while running | Node terminated, lease released, re-dispatched | P0 / P3 |
+| S7 | Slow agent strategy (never decides) | Fallback takes effect, GPUs not idle | P3 |
+| S8 | Malicious strategy (forged / reused leases) | All rejected by the safety envelope | P3 |
+| S9 | Multi-machine task starvation (`gang-starvation.mjs` implemented) | Starvation bound, utilization | P3.5 |
+| S10 | A machine goes offline during a multi-machine task | Revoked as a whole, released, re-planned | P3.5 |
+| S11 | A task finishes early | Reservations only move earlier, never later | P3.5 |
+| S12 | Two Labs contend for GPUs: one side doesn't respond, the agreement over-issues, it drags to the deadline | Hard rules, default fallback | P7 |
+| S13 | Curator false-kill burst | Circuit breaker, weight reduction, escalation | P5 |
+| S14 | Legacy parity: with scripted LLM output, new and old paths produce the same event type sequence | G10 | From P1 |
 
-### 11.3 不变式
+### 11.3 Invariants
 
-| # | 不变式 |
+| # | Invariant |
 |---|---|
-| I1 | 每次状态变化都对应至少一条带 `actor` 的事件 |
-| I2 | 每个项目的 `revision` 严格递增；事件 `revision` 单调不减 |
-| I3 | 事件 `seq` 从 1 起连续（冷段 + 表合起来），已确认事件从不消失 |
-| I4 | 同一节点同一次尝试最多一次 `dispatch/claimed` |
-| I5 | 任何时刻每个 broker 下运行中节点占用的资源 ≤ 容量 |
-| I6 | 任何时刻同一设备不在两个有效租约里 |
-| I7 | 多机租约从不部分签发；签发的形状与请求的某个形状一致 |
-| I8 | Projection 与存储一致（`checkConsistency` 为空） |
-| I9 | 每次专家激活都有 activation 记录、`sessionId`、`inputDigest` |
-| I10 | 每个 applied 意图都能链接到 `activationId`、`sessionId`、`toolCallId` |
-| I11 | 每个 `dispatch/claimed` 都带 `decisionId` 和经过 `verify` 的 `leaseId` |
-| I12 | deferred 节点从不被 claim |
-| I13 | 预留开始时间不晚于上一次估计，除非原因是机器掉线或 extend |
-| I14 | 多机任务的开始时间 ≤ 饿死上限（到达时刻 + 前方及运行中任务的最长剩余 walltime） |
-| I15 | 有空闲容量时，p0 节点从提交到 claim < 1 s |
-| I16 | Executor 之外没有写入（`strictWrites=throw`） |
+| I1 | Every state change corresponds to at least one event carrying an `actor` |
+| I2 | Each project's `revision` strictly increases; event `revision` is monotonically non-decreasing |
+| I3 | Event `seq` is contiguous from 1 (cold segments + table together), and confirmed events never disappear |
+| I4 | At most one `dispatch/claimed` per node per attempt |
+| I5 | At any moment, resources used by running nodes under each broker ≤ capacity |
+| I6 | At any moment, no device is in two valid leases |
+| I7 | Multi-machine leases are never issued partially; the issued shape matches one of the requested shapes |
+| I8 | The Projection is consistent with storage (`checkConsistency` is empty) |
+| I9 | Every expert activation has an activation record, `sessionId`, `inputDigest` |
+| I10 | Every applied intent links to an `activationId`, `sessionId`, `toolCallId` |
+| I11 | Every `dispatch/claimed` carries a `decisionId` and a `leaseId` that passed `verify` |
+| I12 | deferred nodes are never claimed |
+| I13 | A reservation's start time is never later than the previous estimate, unless caused by a machine going offline or an extend |
+| I14 | A multi-machine task's start time ≤ the starvation bound (arrival time + the longest remaining walltime of tasks ahead and running) |
+| I15 | With free capacity, p0 nodes go from submission to claim in < 1 s |
+| I16 | No writes outside the Executor (`strictWrites=throw`) |
 
 ---
 
-## 12. 切换与回滚
+## 12. Cutover and rollback
 
-| 阶段 | 切换方式 | 回滚 | 旧路径移除时间 |
+| Phase | Cutover | Rollback | When the old path is removed |
 |---|---|---|---|
-| P1 | 写者逐文件迁移，无开关（零行为变化，由 S14 保证） | `git revert` 对应提交；数据兼容（只新增字段） | 迁移完成即移除 |
-| P1.10 | 启动时自动迁移 | 用备份导入，回到旧版本代码 | — |
-| P3 | `dispatch.strategy`：先 `legacy-llm` + `shadow=deterministic` 运行一周对比，再切 `deterministic` | 改回 `legacy-llm` | P4 验收后再保留一个版本 |
-| P3.5 | `cluster.planner.mode`：先 `greedy`（与旧版相同），再 `easy` | 改回 `greedy` | 保留 `greedy` 作为对照模式（模拟器用） |
-| P4 | `experts.mode`：新项目 `runtime`，旧项目手动切换 | 改回 `legacy-cycle` | P5 验收后再保留一个版本 |
-| P7 | `contest.mode`：`off` → `shadow` → `consensus` | 改回 `off` | 不移除（`off` 是合法配置） |
+| P1 | Writers migrated file by file, no switch (zero behaviour change, guaranteed by S14) | `git revert` the corresponding commits; data compatible (only new fields) | Removed as soon as migration completes |
+| P1.10 | Automatic migration at startup | Import the backup and go back to the old code version | — |
+| P3 | `dispatch.strategy`: first run `legacy-llm` + `shadow=deterministic` for a week to compare, then switch to `deterministic` | Change back to `legacy-llm` | Kept for one more version after P4 acceptance |
+| P3.5 | `cluster.planner.mode`: first `greedy` (same as the old version), then `easy` | Change back to `greedy` | `greedy` kept as a comparison mode (for the simulator) |
+| P4 | `experts.mode`: `runtime` for new projects, manual switch for old projects | Change back to `legacy-cycle` | Kept for one more version after P5 acceptance |
+| P7 | `contest.mode`: `off` → `shadow` → `consensus` | Change back to `off` | Not removed (`off` is a valid config) |
 
 ---
 
-## 13. 可观测性：事件目录与指标
+## 13. Observability: event catalog and metrics
 
-### 13.1 事件目录
+### 13.1 Event catalog
 
-**保留的旧事件**（名字和 `data` 不变）：`project/created`、`project/edited`、`node/created`、`node/proposed`、`node/approved`、`node/rejected`、`node/edited`、`node/sealed`、`node/started`、`node/execution_started`、`node/completed`、`node/failed`、`node/cancelled`、`node/timeout`、`node/retried`、`node/resumed`、`node/escalated`、`node/model_changed`、`node/merge_prepared`、`node/merge_turn`、`node/remote_prepared`、`node/resource_waiting`、`node/resource_granted`、`node/resource_lost`、`run/started`、`run/completed`、`run/failed`、`run/cancelled`、`cycle/started`、`cycle/finished`、`auto/started`、`auto/stopped`、`auto/paused`、`auto/waiting`、`gc/finished`。
+**Kept old events** (names and `data` unchanged): `project/created`, `project/edited`, `node/created`, `node/proposed`, `node/approved`, `node/rejected`, `node/edited`, `node/sealed`, `node/started`, `node/execution_started`, `node/completed`, `node/failed`, `node/cancelled`, `node/timeout`, `node/retried`, `node/resumed`, `node/escalated`, `node/model_changed`, `node/merge_prepared`, `node/merge_turn`, `node/remote_prepared`, `node/resource_waiting`, `node/resource_granted`, `node/resource_lost`, `run/started`, `run/completed`, `run/failed`, `run/cancelled`, `cycle/started`, `cycle/finished`, `auto/started`, `auto/stopped`, `auto/paused`, `auto/waiting`, `gc/finished`.
 
-**新增**：
+**New**:
 
-| 类别 | 事件 |
+| Category | Events |
 |---|---|
-| 内核 | `kernel/noop`、`node/priority_changed`、`node/deleted`、`node/planned`、`node/activity`、`node/archived`、`node/restored` |
-| 派发 | `dispatch/claimed`、`dispatch/claim_released`、`dispatch/start_failed`、`dispatch/held`、`dispatch/rejected`、`dispatch/released`、`dispatch/shadow_decided`、`dispatch/fallback`、`dispatch/preempting` |
-| 资源 | `resource/reserved`、`resource/reservation_moved`、`resource/reservation_slipped`、`resource/imminent`、`resource/revoked`、`resource/extended` |
-| 轨迹 | `activation/started`、`activation/finished`、`activation/failed` |
-| 触发 | `trigger/fired`、`wake/queued`、`wake/dropped` |
-| 意图 | `intent/submitted`、`intent/applied`、`intent/rejected`、`intent/withdrawn`、`intent/expired`、`intent/vetoed`、`nomination/withdrawn`、`claim/acquired`、`claim/released` |
-| 专家 | `expert/hired`、`expert/draining`、`expert/retired`、`expert/handover`、`notebook/updated` |
-| 纠偏 | `ledger/updated`、`dispute/opened`、`dispute/resolved`、`retro/opened` |
-| 争论 | `dispatch/round_opened`、`dispatch/round_message`、`dispatch/round_agreement`、`dispatch/round_default`（Lab 侧，带 `roundId` 和轮次日志 seq） |
+| Kernel | `kernel/noop`, `node/priority_changed`, `node/deleted`, `node/planned`, `node/activity`, `node/archived`, `node/restored` |
+| Dispatch | `dispatch/claimed`, `dispatch/claim_released`, `dispatch/start_failed`, `dispatch/held`, `dispatch/rejected`, `dispatch/released`, `dispatch/shadow_decided`, `dispatch/fallback`, `dispatch/preempting` |
+| Resources | `resource/reserved`, `resource/reservation_moved`, `resource/reservation_slipped`, `resource/imminent`, `resource/revoked`, `resource/extended` |
+| Trajectory | `activation/started`, `activation/finished`, `activation/failed` |
+| Triggers | `trigger/fired`, `wake/queued`, `wake/dropped` |
+| Intents | `intent/submitted`, `intent/applied`, `intent/rejected`, `intent/withdrawn`, `intent/expired`, `intent/vetoed`, `nomination/withdrawn`, `claim/acquired`, `claim/released` |
+| Experts | `expert/hired`, `expert/draining`, `expert/retired`, `expert/handover`, `notebook/updated` |
+| Correction | `ledger/updated`, `dispute/opened`, `dispute/resolved`, `retro/opened` |
+| Argument | `dispatch/round_opened`, `dispatch/round_message`, `dispatch/round_agreement`, `dispatch/round_default` (Lab side, with `roundId` and round log seq) |
 
-### 13.2 指标
+### 13.2 Metrics
 
-| 指标 | 定义 | 目标 / 用途 |
+| Metric | Definition | Target / use |
 |---|---|---|
-| 时间加权平均并发 | ∑(running 节点数 × 时长) / 总时长 | 相对基线提升 |
-| GPU 空洞时长 | 有可运行节点且有空闲容量的时长 | 趋近 0 |
-| 派发延迟 | runnable → claimed | 本地 < 1 s，集群 < 3 s |
-| commit 延迟 | p50 / p99 | p99 < 20 ms |
-| 激活成本 | 每次激活的输入 / 输出 token | 相对旧快照下降 |
-| 意图结果分布 | applied / rejected（按 code）/ expired | 陈旧率 < 10% |
-| 重复率 | 被标 redundant 的节点比例；`dupRateByExpert` | 下降 |
-| `falseCloseRate` | curator 提名被撤回 / 复活的比例 | < 20% |
-| 升级率 | 升级数 / 意图数 | 监控 |
-| 多机等待 | 实际开始 − 到达；与上限之比 | ≤ 1 |
-| 预留推后次数 | 每个预留的 `slips` | 0（除机器故障） |
-| 预留空闲 GPU 小时 | 排空和占卡导致的空闲 | 监控，受上限约束 |
-| 争论结果 | 轮次数、协议率、回退率、协议相对默认方案的收益 | P7 评估 |
-| 单位 GPU 小时产出 | 每 GPU 小时完成的节点数、指标提升 | 归一化评估（C12） |
+| Time-weighted average concurrency | ∑(running node count × duration) / total duration | Improve over the baseline |
+| GPU gap duration | Time with runnable nodes and free capacity | Approach 0 |
+| Dispatch latency | runnable → claimed | Local < 1 s, cluster < 3 s |
+| commit latency | p50 / p99 | p99 < 20 ms |
+| Activation cost | Input / output tokens per activation | Lower than the old snapshot |
+| Intent outcome distribution | applied / rejected (by code) / expired | Staleness rate < 10% |
+| Duplicate rate | Share of nodes marked redundant; `dupRateByExpert` | Decreasing |
+| `falseCloseRate` | Share of curator nominations withdrawn / resurrected | < 20% |
+| Escalation rate | Escalations / intents | Monitored |
+| Multi-machine wait | Actual start − arrival; ratio to the bound | ≤ 1 |
+| Reservation slips | `slips` per reservation | 0 (except machine failures) |
+| Reserved idle GPU-hours | Idle time caused by draining and holding GPUs | Monitored, bounded by a cap |
+| Argument outcomes | Number of rounds, agreement rate, fallback rate, benefit of agreements over the default plan | P7 evaluation |
+| Output per GPU-hour | Nodes completed and metric improvement per GPU-hour | Normalized evaluation (C12) |
 
 ---
 
-## 14. 风险与 spike 结论的分支处理
+## 14. Risks and branching on spike conclusions
 
-| 风险 / spike | 如果结论是…… | 处理 |
+| Risk / spike | If the conclusion is… | Handling |
 |---|---|---|
-| S1：storageDomain `put` 不保证顺序落盘 | `recover()` 依赖"事件先于记录落盘" | 改为每次 commit 写一条"commit 记录"（单 key，包含全部 effects），记录写完后再写各表；恢复时以 commit 记录为准。Executor 接口不变 |
-| S1：单条记录大小有上限 | 大节点（报告）或大 effects 超限 | `node.put` effects 里的大字段（`report`、`prompt`）改为引用（`{ref:'node', rev}`），恢复时从节点记录取 |
-| S2：激活无法注入工具 | 专家没有作用域工具 | 用 `agents.create({setup})` 创建子会话 + `subagent/catalog` 维持会话树（Copilot 的做法） |
-| S2：工具处理函数拿不到调用会话 | Policy 无法区分调用者 | 每个 Lab 创建的 agent 只注册自己的作用域工具；全局 `metainfer_lab` 改为仅在人类会话 preset 中可见（`presets.patch.yml` 的工具白名单） |
-| S3：DSH 会清理旧会话且不能标记保留 | 轨迹会丢，违反 D2 的前提 | 在 DSH 清理之前由插件把会话归档到 `~/.dsh/metainfer-research-lab/trace-archive/`（原始 `session.v4.jsonl.zstd` 复制，加 sha256），`TraceRef` 增加 `archived` 字段；需要负责人确认（D15） |
-| S3：插件不能创建 DSH 会话 | Codex 轨迹无法收敛 | 保留 `execution-log` 类型的 `TraceRef`（P4.9 已有分支） |
-| S4：domain 不能就地升级 | 需要新 domain | §8.3 第 2 步的复制迁移 |
-| 迁移期双写者 | P1.7 期间新旧写入交错 | 同一文件内一次性迁移完；`strictWrites=warn` 记录残留写入；S14 每个提交都跑 |
-| 专家成本失控 | 多专家 + 多轮查询 | 令牌桶、`queriesPerActivation`、全局规划预算（按实验 GPU 小时的 X% 折算），超预算时票据推迟而不是丢弃 |
-| 争论被"会说的一方"主导 | LLM 被更笃定的陈述说服 | 代价信号（额度）、事后问责（履约统计）、证据可追溯（traceRef）、deadline 后确定性默认 |
-| 规划器估计错误 | 任务提前结束或 walltime 太保守 | 提前结束触发重规划（预留只会提前）；walltime 由 watchdog 强制，不会更晚 |
+| S1: storageDomain `put` doesn't guarantee ordered persistence | `recover()` relies on "events persist before records" | Write one "commit record" per commit (a single key with all effects), then write the tables after the record is written; recovery relies on the commit record. The Executor interface is unchanged |
+| S1: single records have a size limit | Large nodes (reports) or large effects exceed it | Large fields in `node.put` effects (`report`, `prompt`) become references (`{ref:'node', rev}`), taken from the node record during recovery |
+| S2: activations can't inject tools | Experts have no scoped tools | Create child sessions with `agents.create({setup})` + `subagent/catalog` to keep the session tree (Copilot's approach) |
+| S2: tool handlers can't get the calling session | Policy can't tell callers apart | Each Lab-created agent registers only its own scoped tools; the global `metainfer_lab` becomes visible only in human session presets (tool allow-list in `presets.patch.yml`) |
+| S3: DSH cleans up old sessions and they can't be marked to keep | Trajectories get lost, breaking D2's premise | Before DSH cleans up, the plugin archives sessions to `~/.dsh/metainfer-research-lab/trace-archive/` (copying the raw `session.v4.jsonl.zstd`, plus sha256), and `TraceRef` gains an `archived` field; needs owner confirmation (D15) |
+| S3: plugins can't create DSH sessions | Codex trajectories can't converge | Keep the `execution-log` type of `TraceRef` (the branch already in P4.9) |
+| S4: the domain can't upgrade in place | A new domain is needed | The copy migration in step 2 of §8.3 |
+| Dual writers during migration | Old and new writes interleave during P1.7 | Migrate each file completely in one go; `strictWrites=warn` records leftover writes; run S14 on every commit |
+| Expert cost out of control | Multiple experts + multiple query rounds | Token buckets, `queriesPerActivation`, a global planning budget (X% of experiment GPU-hours), deferring tickets rather than dropping them when over budget |
+| Arguments dominated by "the side that talks better" | LLMs persuaded by more assertive statements | Cost signals (credits), after-the-fact accountability (fulfilment statistics), traceable evidence (traceRef), deterministic default after the deadline |
+| Planner misestimates | Tasks finish early or walltime is too conservative | Early finish triggers re-planning (reservations only move earlier); walltime is enforced by the watchdog and never later |
 
 ---
 
-## 15. 完工定义
+## 15. Definition of done
 
-全部满足才算完成：
+Done only when all of the following hold:
 
-1. 所有 WP 在 PROGRESS.md 中为 done，偏差均有说明。
-2. `npm test` 全部通过；模拟场景 S1–S14 在 5 个种子上全部通过，不变式 I1–I16 全部成立。
-3. §13.2 的指标在 S1 / S2 上达到目标，并与 `baseline.json` 对比记录在 `docs/refactor/results.md`。
-4. `strictWrites=throw` 在生产配置中开启一周无报错后，作为默认值。
-5. 文档：`docs/01-architecture.md`、`docs/02-agents-orchestration.md` 更新为新架构；本文末尾追加"实施结果"。
-6. 旧路径按 §12 的时间表移除。
+1. All WPs are done in PROGRESS.md, with all deviations explained.
+2. `npm test` all passes; simulation scenarios S1–S14 all pass over 5 seeds, and invariants I1–I16 all hold.
+3. §13.2 metrics reach targets on S1 / S2, with the comparison against `baseline.json` recorded in `docs/refactor/results.md`.
+4. After `strictWrites=throw` runs in the production config for a week without errors, it becomes the default.
+5. Docs: `docs/01-architecture.md`, `docs/02-agents-orchestration.md` updated to the new architecture; append "Implementation results" at the end of this doc.
+6. Old paths removed on the §12 schedule.
 
 ---
 
-## 附录 A. 设计记录条目到工作包的映射
+## Appendix A. Mapping design record items to work packages
 
-### A.1 附录 B 决策
+### A.1 Appendix B decisions
 
-| # | 决策 | 处理 | WP |
+| # | Decision | Handling | WP |
 |---|---|---|---|
-| B1 | `metainfer_lab` 按 preset 收敛 action | 接受，扩展为全 actor 能力表 | P2.2 |
-| B2 | 专家 = 描述符 | 接受 | P4.1 |
-| B3 | 队列是派生视图 | 接受（G11） | P1.4 |
-| B4 | 优先级四元组 + 提交点 | 接受；提交点 = `node.claim` | P3 ✅ |
-| B5 | 人的节点默认 p0，不经 LLM | 接受 | P3.6 |
-| B6 | prune = `deferred` 类别 | 接受，加归档层 | P5.3 |
-| B7 | 只有 planned 可被 prune，无级联 | 接受 | P5.3 |
-| B8 | 唯一可执行口径 | 接受（`projection.runnable`） | P1.4 ✅ |
-| B9 | 专家只提议 | 接受（G4） | P2、P5 |
-| B10 | dispatcher 不含 LLM | 修改：dispatcher 是接口，默认确定性；LLM 策略可插拔但受安全包络约束 | P3 |
-| B11 | 专家三级 | 修改为作用域分区 + 升级路由（D7） | P5.5 |
-| B12 | 单个 chief 作为例外仲裁 | 接受为 arbiter，加不可见性和配额 | P5.7 |
-| B13 | 上报由确定性触发码驱动 | 接受 | P4.5、P5.7 |
-| B14 | 乐观提交 + 否决窗口 | 接受 | P5.7 |
-| B15 | 小推送 + `dag_*` | 接受，增加 `dag_query`、`trace_explain`、`resource_status` | P4.3 |
-| B16 | 驻留会话 | 修改为无状态激活 + 笔记本 + 游标（D6） | P4.2、P4.4 |
-| B17 | 确定性召回 + 专家裁决 | 接受；召回索引化（tag + LSH） | P5.4、P5.6 |
-| B18 | `tag:{hypothesis, variant}` | 接受，加 `lever` | P5.4 |
-| B19 | 单个 curator | 接受 | P5.6 |
-| B20 | 建子节点 = 投票 | 接受，加计权 | P5.2 |
-| B21 | 意图日志 + basis | 接受 | P1.3 ✅、P5.1 |
-| B22 | 冲突默认保持现状 | 接受 | P6.4 |
-| B23 | 预测误差复盘，不投票 | 接受 | P6.3 |
-| B24 | claim 谓词化 | 接受，加 `infer` 标记与 Wilson 下界 | P6.1 |
-| B25 | 截断显式化 | 接受 | P4.3 |
-| B26 | `summary ≤ 500` | 反对；改为新增 `headline`（D16） | P6.6 |
-| B27 | 不可逆动作的验证强度分级 | 接受（L0–L3） | P2.2、P6.1 |
+| B1 | Narrow `metainfer_lab` actions per preset | Accepted, extended to an all-actor capability table | P2.2 |
+| B2 | Expert = descriptor | Accepted | P4.1 |
+| B3 | The queue is a derived view | Accepted (G11) | P1.4 |
+| B4 | Priority 4-tuple + commit point | Accepted; commit point = `node.claim` | P3 ✅ |
+| B5 | Human nodes default to p0, no LLM | Accepted | P3.6 |
+| B6 | prune = `deferred` class | Accepted, with an archive tier added | P5.3 |
+| B7 | Only planned can be pruned, no cascading | Accepted | P5.3 |
+| B8 | Single runnable definition | Accepted (`projection.runnable`) | P1.4 ✅ |
+| B9 | Experts only propose | Accepted (G4) | P2, P5 |
+| B10 | The dispatcher contains no LLM | Modified: the dispatcher is an interface, deterministic by default; LLM strategies are pluggable but bound by the safety envelope | P3 |
+| B11 | Three expert levels | Modified into scope partitioning + escalation routing (D7) | P5.5 |
+| B12 | A single chief as exception arbiter | Accepted as the arbiter, with invisibility and quotas added | P5.7 |
+| B13 | Escalation driven by deterministic trigger codes | Accepted | P4.5, P5.7 |
+| B14 | Optimistic commit + veto window | Accepted | P5.7 |
+| B15 | Small pushes + `dag_*` | Accepted, adding `dag_query`, `trace_explain`, `resource_status` | P4.3 |
+| B16 | Resident sessions | Modified into stateless activation + notebook + cursor (D6) | P4.2, P4.4 |
+| B17 | Deterministic recall + expert ruling | Accepted; recall indexed (tag + LSH) | P5.4, P5.6 |
+| B18 | `tag:{hypothesis, variant}` | Accepted, adding `lever` | P5.4 |
+| B19 | A single curator | Accepted | P5.6 |
+| B20 | Creating a child = a vote | Accepted, with weighting added | P5.2 |
+| B21 | Intent log + basis | Accepted | P1.3 ✅, P5.1 |
+| B22 | Conflicts default to the status quo | Accepted | P6.4 |
+| B23 | Prediction-error retrospective, no voting | Accepted | P6.3 |
+| B24 | Claims as predicates | Accepted, adding the `infer` mark and the Wilson lower bound | P6.1 |
+| B25 | Explicit truncation | Accepted | P4.3 |
+| B26 | `summary ≤ 500` | Rejected; add `headline` instead (D16) | P6.6 |
+| B27 | Graded verification strength for irreversible actions | Accepted (L0–L3) | P2.2, P6.1 |
 
-### A.2 附录 C 开放问题
+### A.2 Appendix C open questions
 
-| # | 回答 | WP |
+| # | Answer | WP |
 |---|---|---|
-| C1 | deferred 积压：TTL 后归档，热索引移出，地图聚合显示，`maxDeferred` | P5.3 |
-| C2 | arbiter 退化：不可见、配额、升级率监控 | P5.7 |
-| C3 | 驻留会话代价：不用驻留会话（D6） | P4 |
-| C4 | 三级过重：不做固定层级（D7） | P5.5 |
-| C5 | 代码执行边界：语义动作由专家以意图提出，代码执行；无法以意图表达的动作升级到 arbiter 或人 | P5.1 |
-| C6 | 谓词覆盖不到的 claim：允许，标 `infer`，不计证据 | P6.1 |
-| C7 | 对抗"少给 claim"：Wilson 下界 + 按证据数加权 + 按不可逆等级要求最少证据 | P6.1 |
-| C8 | 刷节点保分支：投票计权、配额 | P5.2 |
-| C9 | 误杀不对称：planned defer 阈值放宽；running cancel 需 arbiter；completed 只标记 | P5.6 |
-| C10 | 成本模型：令牌桶 + 全局规划预算按实验 GPU 小时折算 | P4.1 |
-| C11 | curator 频率：候选对数量触发 + 最大间隔兜底 | P4.5 |
-| C12 | 成功度量：并发度、GPU 空洞，加单位 GPU 小时产出 | §13.2 |
-| C13 | Goodhart：绩效看结果和校准度，不看采纳率 | P6.5 |
-| C14 | 不停机迁移：开关 + 影子模式 + 遗留对等场景 | §12 |
+| C1 | deferred backlog: archive after TTL, move out of the hot index, show aggregated on the map, `maxDeferred` | P5.3 |
+| C2 | Arbiter degradation: invisibility, quotas, escalation-rate monitoring | P5.7 |
+| C3 | Cost of resident sessions: don't use resident sessions (D6) | P4 |
+| C4 | Three levels too heavy: no fixed hierarchy (D7) | P5.5 |
+| C5 | Code execution boundary: semantic actions are proposed by experts as intents and executed by code; actions that can't be expressed as intents escalate to the arbiter or a human | P5.1 |
+| C6 | Claims predicates can't cover: allowed, marked `infer`, not counted as evidence | P6.1 |
+| C7 | Countering "making fewer claims": Wilson lower bound + weighting by evidence count + minimum evidence by irreversibility level | P6.1 |
+| C8 | Padding nodes to keep a branch alive: vote weighting, quotas | P5.2 |
+| C9 | Asymmetric false kills: looser threshold for deferring planned; cancelling running needs the arbiter; completed only marked | P5.6 |
+| C10 | Cost model: token buckets + a global planning budget converted from experiment GPU-hours | P4.1 |
+| C11 | Curator frequency: triggered by candidate pair count + max interval fallback | P4.5 |
+| C12 | Success measures: concurrency, GPU gaps, plus output per GPU-hour | §13.2 |
+| C13 | Goodhart: performance looks at outcomes and calibration, not acceptance rate | P6.5 |
+| C14 | Zero-downtime migration: switches + shadow mode + legacy parity scenario | §12 |
 
 ---
 
-## 附录 B. 文件改动索引
+## Appendix B. File change index
 
-| 文件 | 改动 WP |
+| File | WPs changing it |
 |---|---|
-| `index.js` | P1.4（load 投影）、P1.3（启动时 recover）、P3.6（创建 Dispatcher）、P4（专家运行时生命周期） |
-| `host/store.js` | ✅ P1.2；P1.2（limit、冷段）、P1.7g（写保护）、P1.10（v2 表） |
-| `host/runtime.js` | P1.7e、P1.8、P3.6（`dispatchLease`、删除申请型 pump）、P3.5.5（`prepareLaunch`）、P3.5.8–9、P4.5（K8） |
-| `host/orchestrator.js` | P1.6、P1.7d、P3.6、P4.6 |
-| `host/auto.js` | P1.7b、P1.8、P3.6、P4.6 |
-| `host/gc.js` | P1.6、P1.7c、P4.7 |
-| `host/lab-service.js` | P1.7f、P1.8、P1.9、P2.1、P3.6（p0 默认）、P5.8 |
+| `index.js` | P1.4 (load projection), P1.3 (recover at startup), P3.6 (create Dispatchers), P4 (expert runtime lifecycle) |
+| `host/store.js` | ✅ P1.2; P1.2 (limit, cold segments), P1.7g (write protection), P1.10 (v2 tables) |
+| `host/runtime.js` | P1.7e, P1.8, P3.6 (`dispatchLease`, delete the request-type pump), P3.5.5 (`prepareLaunch`), P3.5.8–9, P4.5 (K8) |
+| `host/orchestrator.js` | P1.6, P1.7d, P3.6, P4.6 |
+| `host/auto.js` | P1.7b, P1.8, P3.6, P4.6 |
+| `host/gc.js` | P1.6, P1.7c, P4.7 |
+| `host/lab-service.js` | P1.7f, P1.8, P1.9, P2.1, P3.6 (p0 default), P5.8 |
 | `host/reconcile.js` | P1.7a |
-| `host/cluster.js` | ✅ P0.1；P3.5.1（拆分）、P3.7 |
-| `host/snapshot.js` | P1.8、P4.6（删 `reportSummary`） |
-| `host/agent-tool.js` | P2.1、P2.2 |
-| `host/http.js`、`host/mcp.js` | P1.9、P2.1、P2.3 |
-| `host/transcript.js`、`host/execution-log.js` | P4.9 |
+| `host/cluster.js` | ✅ P0.1; P3.5.1 (split), P3.7 |
+| `host/snapshot.js` | P1.8, P4.6 (delete `reportSummary`) |
+| `host/agent-tool.js` | P2.1, P2.2 |
+| `host/http.js`, `host/mcp.js` | P1.9, P2.1, P2.3 |
+| `host/transcript.js`, `host/execution-log.js` | P4.9 |
 | `host/remote-run.js` | P3.5.5 |
-| `presets.patch.yml` | P2.2、P4.1（`lab-expert` 系列 preset）、P4.7（K15） |
-| `client.js`、`locale/*.json` | P1.9、P3.5.10、P5.8、P6.5 |
-| `package.json` | ✅ `files`、`scripts` |
+| `presets.patch.yml` | P2.2, P4.1 (`lab-expert` family presets), P4.7 (K15) |
+| `client.js`, `locale/*.json` | P1.9, P3.5.10, P5.8, P6.5 |
+| `package.json` | ✅ `files`, `scripts` |
 
-## 11. 变更记录：删除 legacy-cycle 与 Step（2026-11-19）
+## 11. Change log: removing legacy-cycle and Step (2026-11-19)
 
-operator 决策：**不再保留 legacy advisor cycle 兼容层**，只保留「专家 + worker 异步」这一条路径。
+Operator decision: **the legacy advisor cycle compatibility layer is no longer kept**; only the single path "experts + async workers" remains.
 
-- `expertsMode` 合法值收敛为 `hierarchy|resident`，默认 `hierarchy`；`legacy-cycle` 从配置校验、
-  `advance_migration` 与状态输出中删除；存量项目读取时自动前移为 `hierarchy`（不报错、不改数据）。
-- `migration.phase` 起点从 1 改为 2（phase 1 的旧运行时已不存在）。
-- `dispatch.strategy` 只接受 `deterministic`；`legacy-llm` / `shadow-deterministic` 删除。
-- `hierarchyMode()` 恒为 true（保留函数名，规划器多处引用）。
-- **Step 概念删除**：移除 agent 工具 `step` action、HTTP `project.step` 路由、`service.step()`、
-  顶栏 Step 按钮、`StepBanner` 及其状态；自动挡 tick 内部的 `orchestrator.step()`（规划）保留，
-  但不再对外暴露为“手动跑一轮”。
+- Valid values of `expertsMode` converge to `hierarchy|resident`, default `hierarchy`; `legacy-cycle` is removed from config validation,
+  `advance_migration` and status output; existing projects are moved forward to `hierarchy` automatically on read (no error, no data change).
+- The starting point of `migration.phase` changes from 1 to 2 (phase 1's old runtime no longer exists).
+- `dispatch.strategy` only accepts `deterministic`; `legacy-llm` / `shadow-deterministic` are deleted.
+- `hierarchyMode()` is always true (the function name is kept, since the planner references it in several places).
+- **The Step concept is removed**: removed the agent tool `step` action, the HTTP `project.step` route, `service.step()`,
+  the top-bar Step button, `StepBanner` and its state; `orchestrator.step()` (planning) inside the auto-mode tick is kept,
+  but no longer exposed as "run one round manually".
