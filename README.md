@@ -1,3 +1,10 @@
+> **English translation** of [HuangPuStar/MetaInfer](https://github.com/HuangPuStar/MetaInfer) at commit `7c5bf32`.
+> Translated: README, docs, code comments, UI/error strings, prompts, figure scripts.
+> Left as-is on purpose: `locale/zh.json` and the embedded zh bundle in `client.js` (so the language toggle still works);
+> `docs/refactor/VERIFICATION.md` and `docs/refactor/DESIGN-CHECKLIST.md` (large raw logs, still Chinese);
+> Chinese keywords/regexes that parse user input or provider errors (`host/placement.js`, `host/auto.js`, `host/role-errors.js`, `host/webots-server-intake.js`) and test fixtures that exercise them.
+> Upstream ships no LICENSE file.
+
 # DSH MetaInfer Research Lab · Research Lab (MVP design)
 
 > Turn DeepSeek Harness from a "general coding agent" into an "IDE-style experiment platform that explores research and iterates on optimization automatically".
